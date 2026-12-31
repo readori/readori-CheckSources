@@ -145,7 +145,7 @@ def _emit_fetch(resp: Any, url: str, method: str, attempt: Any, started: float, 
         "status": int(getattr(resp, "status_code", 0) or 0),
         "final_url": str(getattr(resp, "url", "") or url),
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
-        "request_headers": {str(k): str(v) for k, v in sent.items()},
+        "request_headers": {str(k): str(v) for k, v in sent.items() if v != "@@@SKIP_HEADER@@@"},  # urllib3.util.SKIP_HEADER: not sent
         "request_body": request_body if isinstance(request_body, str) else None,
         "response_headers": {str(k): str(v) for k, v in dict(getattr(resp, "headers", None) or {}).items()},
         "history": history,

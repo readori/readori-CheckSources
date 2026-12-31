@@ -1,11 +1,11 @@
-"""R159: remaining rrs / full-package rule gaps (offline; patched fetches and synthetic pages only).
+"""R159: remaining rule gaps of large source batches (offline; patched fetches and synthetic pages only).
 
-Profile 1.1.2 only (mirrors the Swift packages E1-JS / E1-RULE, new `AppProfile` flags): G1 option-js `java.url` / `java.headerMap`, G2 Java-string
-`.length()`, xs8 `Elements.remove(int)` / `subList().clear()`, G3 `<?xml` content parsed as XML, yamibo JsoupXpath string operators
-(`^=` `$=` `*=` `~=` `!~`), wenxue88 volume raw-url title prefix.
-Validator-only (both profiles): G4 next-chapter boundary + `nextChapterUrl` binding, G5 explore transport errors +
-`bookSourceType` in the report entry, G6 rate-limit pages (App `containsSearchBlockingPageSignals` AND `containsAntiBotOrRateLimitSignals`), czbooks
-`java.t2s` speed, xs8 toc gaps (bracket-depth `~=`, complex `:has()`, hidden `_parent`).
+Mirrors the App: G1 option-js `java.url` / `java.headerMap`, G2 Java-string
+`.length()`, sample-aa `Elements.remove(int)` / `subList().clear()`, G3 `<?xml` content parsed as XML, sample-ab JsoupXpath string operators
+(`^=` `$=` `*=` `~=` `!~`), sample-c volume raw-url title prefix.
+Validator-only: G4 next-chapter boundary + `nextChapterUrl` binding, G5 explore transport errors +
+`bookSourceType` in the report entry, G6 rate-limit pages (App `containsSearchBlockingPageSignals` AND `containsAntiBotOrRateLimitSignals`), sample-o
+`java.t2s` speed, sample-aa toc gaps (bracket-depth `~=`, complex `:has()`, hidden `_parent`).
 """
 from __future__ import annotations
 
@@ -58,26 +58,6 @@ def _runtime(src: dict[str, Any] | None = None) -> vsp.RuleRuntime:
     return vsp.make_runtime(src or {"bookSourceName": "R159", "bookSourceUrl": BASE})
 
 
-# ------------------------------------------------------------------------------------------------ profile flags
-
-NEW_FLAGS = (
-    "js_option_java_url_header_map",
-    "js_string_length_method",
-    "js_elements_remove_by_index",
-    "xml_prefix_uses_xml_parser",
-    "xpath_string_operators",
-    "toc_volume_raw_url_title_prefix_filter",
-)
-
-
-@pytest.mark.parametrize("flag", NEW_FLAGS)
-def test_new_profile_flags_are_off_for_1_1_1_and_on_for_1_1_2(flag: str) -> None:
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert getattr(app_profiles.current_app_profile(), flag) is False
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert getattr(app_profiles.current_app_profile(), flag) is True
-
-
 # ------------------------------------------------------------------------------------------------ G1 option js: java.url / java.headerMap
 
 OPTION_JS_TEMPLATE = (
@@ -89,10 +69,9 @@ OPTION_JS_TEMPLATE = (
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_g1_option_js_sees_the_request_url_and_a_writable_header_map_on_1_1_2() -> None:
+def test_g1_option_js_sees_the_request_url_and_a_writable_header_map() -> None:
     runtime = _runtime({"bookSourceName": "g1", "bookSourceUrl": BASE, "header": json.dumps({"Accept": "text/x"})})
-    with app_profiles.app_profile_scope("1.1.2"):
-        url, opts = vsp._build_url_with_options(OPTION_JS_TEMPLATE, "kw", 1, runtime)
+    url, opts = vsp._build_url_with_options(OPTION_JS_TEMPLATE, "kw", 1, runtime)
     # java.url is the ABSOLUTE url before the options (Legado AnalyzeUrl.kt:218): https://example.test/search?q=kw (28 chars)
     assert url == f"{BASE}/search?q=kw&extra=1"
     assert opts["headers"]["Cookie"] == f"is_human={len(BASE + '/search?q=kw')}"
@@ -108,27 +87,15 @@ def test_g1_header_map_put_returns_the_previous_value_and_remove_works() -> None
         "var c = java.headerMap.containsKey('K'); var d = java.headerMap.remove('K'); var e = java.headerMap.get('K');"
         "a + '|' + b + '|' + c + '|' + d + '|' + e\"}"
     )
-    with app_profiles.app_profile_scope("1.1.2"):
-        url, _opts = vsp._build_url_with_options(template, "x", 1, _runtime())
+    url, _opts = vsp._build_url_with_options(template, "x", 1, _runtime())
     assert url == "null|1|true|2|null"
-
-
-@needs_js
-@pytest.mark.usefixtures("js_engine")
-def test_g1_is_not_applied_on_1_1_1() -> None:
-    runtime = _runtime()
-    with app_profiles.app_profile_scope("1.1.1"):
-        url, opts = vsp._build_url_with_options(OPTION_JS_TEMPLATE, "kw", 1, runtime)
-    assert "Cookie" not in (opts.get("headers") or {})
-    assert url != f"{BASE}/search?q=kw&extra=1"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
 def test_g1_an_option_js_without_header_writes_leaves_the_headers_option_alone() -> None:
     template = '/s?k={{key}},{"headers":{"Referer":"https://r.test"},"js":"java.url + \'&p=2\'"}'
-    with app_profiles.app_profile_scope("1.1.2"):
-        url, opts = vsp._build_url_with_options(template, "q", 1, _runtime())
+    url, opts = vsp._build_url_with_options(template, "q", 1, _runtime())
     assert url == f"{BASE}/s?k=q&p=2"
     assert opts["headers"] == {"Referer": "https://r.test"}
 
@@ -142,8 +109,7 @@ def test_g1_header_map_names_are_case_insensitive_like_the_app() -> None:
         "[a, b, c, d, e].join('|')\"}"
     )
     runtime = _runtime({"bookSourceName": "g1", "bookSourceUrl": BASE, "header": json.dumps({"Cookie": "seed"})})
-    with app_profiles.app_profile_scope("1.1.2"):
-        url, opts = vsp._build_url_with_options(template, "x", 1, runtime)
+    url, opts = vsp._build_url_with_options(template, "x", 1, runtime)
     assert url == "seed|true|1|1|2"  # put overwrites the existing name in place and returns the previous value
     assert opts["headers"] == {"Cookie": "2"}  # and no second `cookie` entry appears
 
@@ -153,8 +119,7 @@ def test_g1_header_map_names_are_case_insensitive_like_the_app() -> None:
 def test_g1_a_removed_source_header_is_not_sent() -> None:
     template = '/s,{"js":"java.headerMap.remove(\'x-token\'); java.url"}'
     runtime = _runtime({"bookSourceName": "g1", "bookSourceUrl": BASE, "header": json.dumps({"X-Token": "t", "Accept": "a"})})
-    with app_profiles.app_profile_scope("1.1.2"):
-        _url, opts = vsp._build_url_with_options(template, "x", 1, runtime)
+    _url, opts = vsp._build_url_with_options(template, "x", 1, runtime)
     merged = vsp.merge_request_headers(dict(runtime.headers or {}), opts.get("headers"))
     assert "X-Token" not in merged and merged["Accept"] == "a"
 
@@ -170,8 +135,7 @@ def test_g1_the_prelude_takes_the_url_and_headers_as_data_not_code() -> None:
     hostile = "__SEED__ __PREFIX__ ');java.put('pwn','1');('"
     runtime = _runtime({"bookSourceName": "g1", "bookSourceUrl": BASE, "header": json.dumps({"X": hostile})})
     template = '/s,{"js":"java.headerMap.get(\'X\') + \'|\' + java.get(\'pwn\')"}'
-    with app_profiles.app_profile_scope("1.1.2"):
-        url, _opts = vsp._build_url_with_options(template, "x", 1, runtime)
+    url, _opts = vsp._build_url_with_options(template, "x", 1, runtime)
     assert url == hostile + "|"
     assert "pwn" not in (runtime.variables or {})
 
@@ -181,11 +145,10 @@ def test_g1_the_prelude_takes_the_url_and_headers_as_data_not_code() -> None:
 def test_g1_a_throwing_option_js_leaves_no_bookkeeping_variable_behind() -> None:
     template = '/s,{"js":"java.headerMap.put(\'K\', \'1\'); throw new Error(\'boom\')"}'
     runtime = _runtime()
-    with app_profiles.app_profile_scope("1.1.2"):
-        try:
-            vsp._build_url_with_options(template, "x", 1, runtime)
-        except Exception:
-            pass
+    try:
+        vsp._build_url_with_options(template, "x", 1, runtime)
+    except Exception:
+        pass
     assert not any(str(key).startswith("__optHdr") for key in (runtime.variables or {}))
 
 
@@ -215,69 +178,55 @@ def test_g2_rewrite_reaches_the_code_inside_a_template_literal_interpolation() -
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_g2_string_length_method_works_on_1_1_2_and_the_property_still_does() -> None:
+def test_g2_string_length_method_works_and_the_property_still_does() -> None:
     runtime = _runtime()
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js("var k = 'abcd'; k.length() + ':' + k.length", "", runtime) == "4:4"
-        assert vsp.evaluate_js("'x.length()' + ['a','b'].length", "", runtime) == "x.length()2"
-        assert vsp.evaluate_js("var k = 'ab'; `n=${k.length()}|${'xyz'.length()}`", "", runtime) == "n=2|3"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js("var k = 'abcd'; k.length()", "", _runtime()) == ""  # TypeError: not a function
+    assert vsp.evaluate_js("var k = 'abcd'; k.length() + ':' + k.length", "", runtime) == "4:4"
+    assert vsp.evaluate_js("'x.length()' + ['a','b'].length", "", runtime) == "x.length()2"
+    assert vsp.evaluate_js("var k = 'ab'; `n=${k.length()}|${'xyz'.length()}`", "", runtime) == "n=2|3"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_g2_an_object_with_its_own_length_method_keeps_it_on_1_1_2() -> None:
+def test_g2_an_object_with_its_own_length_method_keeps_it() -> None:
     """P1-1: Rhino calls the object's own `length()`; a blind `.length()` -> `.length` rewrite would return a function."""
     script = (
         "var o = { items: [1, 2, 3], length: function() { return this.items.length * 10; } };"
         "function Stack() { this.n = 4; } Stack.prototype.length = function() { return this.n; };"
         "[o.length(), new Stack().length(), 'abc'.length(), java.getFile('nothing-here.txt').length()].join('|')"
     )
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "30|4|3|0"
+    assert vsp.evaluate_js(script, "", _runtime()) == "30|4|3|0"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
 def test_g2_anything_else_still_throws_like_before() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js("try { [1, 2].length(); 'no' } catch (e) { 'threw' }", "", _runtime()) == "threw"
-        assert vsp.evaluate_js("try { var n = 5; n.length(); 'no' } catch (e) { 'threw' }", "", _runtime()) == "threw"
+    assert vsp.evaluate_js("try { [1, 2].length(); 'no' } catch (e) { 'threw' }", "", _runtime()) == "threw"
+    assert vsp.evaluate_js("try { var n = 5; n.length(); 'no' } catch (e) { 'threw' }", "", _runtime()) == "threw"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_g2_the_helper_is_not_enumerable_and_is_absent_on_1_1_1() -> None:
+def test_g2_the_helper_is_not_enumerable() -> None:
     script = "var seen = []; for (var key in {a: 1}) seen.push(key); seen.join(',') + '|' + (typeof Object.prototype.__readoriJavaLength)"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "a|function"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "a|undefined"
+    assert vsp.evaluate_js(script, "", _runtime()) == "a|function"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
 def test_g2_the_eval_ed_source_comment_is_rewritten_like_the_script() -> None:
     src = {"bookSourceName": "g2", "bookSourceUrl": BASE, "bookSourceComment": "var cm = 'abcde'; cm.length();"}
-    with app_profiles.app_profile_scope("1.1.2"):
-        runtime = vsp.make_runtime(src)
-        assert vsp._source_comment_for_engine(runtime) == "var cm = 'abcde'; cm.__readoriJavaLength();"
-        assert vsp.evaluate_js("eval(String(source.bookSourceComment))", "", runtime) == "5"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp._source_comment_for_engine(vsp.make_runtime(src)) == src["bookSourceComment"]
+    runtime = vsp.make_runtime(src)
+    assert vsp._source_comment_for_engine(runtime) == "var cm = 'abcde'; cm.__readoriJavaLength();"
+    assert vsp.evaluate_js("eval(String(source.bookSourceComment))", "", runtime) == "5"
 
 
-def test_g2_the_shared_js_lib_is_rewritten_on_1_1_2_only() -> None:
+def test_g2_the_shared_js_lib_is_rewritten_only() -> None:
     runtime = _runtime()
     runtime.js_lib = "function n(s) { return s.length(); }"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp._js_lib_for_engine(runtime) == "function n(s) { return s.__readoriJavaLength(); }"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp._js_lib_for_engine(runtime) == "function n(s) { return s.length(); }"
+    assert vsp._js_lib_for_engine(runtime) == "function n(s) { return s.__readoriJavaLength(); }"
 
 
-# ------------------------------------------------------------------------------------------------ xs8 Elements.remove(int) / subList().clear()
+# ------------------------------------------------------------------------------------------------ sample-aa Elements.remove(int) / subList().clear()
 
 LIST_HTML = "<ul><li>a</li><li>b</li><li>c</li><li>d</li></ul>"
 
@@ -288,60 +237,37 @@ def _jsoup_js(body: str) -> str:
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_xs8_elements_remove_with_an_index_removes_from_the_list_on_1_1_2() -> None:
+def test_sample_aa_elements_remove_with_an_index_removes_from_the_list() -> None:
     script = _jsoup_js("var r = l.remove(1); r.text() + '|' + l.size() + '|' + l.eachText().join(',') + '|' + d.select('li').size()")
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "b|3|a,c,d|4"  # the DOM keeps all four
+    assert vsp.evaluate_js(script, "", _runtime()) == "b|3|a,c,d|4"  # the DOM keeps all four
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_xs8_elements_remove_without_arguments_is_still_the_dom_removal() -> None:
+def test_sample_aa_elements_remove_without_arguments_is_still_the_dom_removal() -> None:
     script = _jsoup_js("l.remove(); l.size() + '|' + d.select('li').size()")
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "0|0"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "0|0"
+    assert vsp.evaluate_js(script, "", _runtime()) == "0|0"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_xs8_elements_remove_with_an_index_is_the_dom_removal_on_1_1_1() -> None:
-    script = _jsoup_js("l.remove(1); l.size()")
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "0"
-
-
-@needs_js
-@pytest.mark.usefixtures("js_engine")
-def test_xs8_elements_remove_with_an_index_out_of_range_throws() -> None:
+def test_sample_aa_elements_remove_with_an_index_out_of_range_throws() -> None:
     script = _jsoup_js("try { l.remove(9); 'no' } catch (e) { 'threw' }")
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "threw"
+    assert vsp.evaluate_js(script, "", _runtime()) == "threw"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_xs8_sublist_clear_removes_the_range_from_the_list() -> None:
+def test_sample_aa_sublist_clear_removes_the_range_from_the_list() -> None:
     script = _jsoup_js("var s = l.subList(1, 3); var n = s.length; s.clear(); n + '|' + l.size() + '|' + l.eachText().join(',')")
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "2|2|a,d"
+    assert vsp.evaluate_js(script, "", _runtime()) == "2|2|a,d"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-def test_xs8_sublist_clamps_its_indexes_like_the_app() -> None:
+def test_sample_aa_sublist_clamps_its_indexes_like_the_app() -> None:
     script = _jsoup_js("l.subList(-5, 99).clear(); l.size() + '|' + l.subList(3, 1).length")
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "0|0"
-
-
-@needs_js
-@pytest.mark.usefixtures("js_engine")
-def test_xs8_sublist_does_not_exist_on_1_1_1() -> None:
-    script = _jsoup_js("'[' + typeof l.subList + ']'")
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "[undefined]"
+    assert vsp.evaluate_js(script, "", _runtime()) == "0|0"
 
 
 # ------------------------------------------------------------------------------------------------ G3 `<?xml` content is parsed as XML
@@ -353,61 +279,55 @@ RSS = (
 )
 
 
-def test_g3_rss_link_keeps_its_text_on_1_1_2() -> None:
+def test_g3_rss_link_keeps_its_text() -> None:
     runtime = _runtime()
-    with app_profiles.app_profile_scope("1.1.2"):
-        items = vsp.evaluate_css_chain_rule("tag.channel@tag.item", RSS, runtime)
-        assert len(items) == 2
-        assert [vsp.evaluate_css_chain_rule("tag.link@text", item, runtime) for item in items] == [
-            ["https://a.example/p/1"], ["https://a.example/p/2"]
-        ]
-        # the prefix test is case-insensitive
-        assert vsp.evaluate_css_chain_rule("tag.link@text", RSS.replace("<?xml", "<?XML", 1), runtime) == [
-            "https://a.example/p/1", "https://a.example/p/2"
-        ]
-        # Legado AnalyzeByJSoup.kt:31 tests the raw string: no whitespace / BOM trimming
-        assert vsp.evaluate_css_chain_rule("tag.link@text", "\ufeff" + RSS, runtime) == []
-        assert vsp.evaluate_css_chain_rule("tag.link@text", "\n  " + RSS, runtime) == []
+    items = vsp.evaluate_css_chain_rule("tag.channel@tag.item", RSS, runtime)
+    assert len(items) == 2
+    assert [vsp.evaluate_css_chain_rule("tag.link@text", item, runtime) for item in items] == [
+        ["https://a.example/p/1"], ["https://a.example/p/2"]
+    ]
+    # the prefix test is case-insensitive
+    assert vsp.evaluate_css_chain_rule("tag.link@text", RSS.replace("<?xml", "<?XML", 1), runtime) == [
+        "https://a.example/p/1", "https://a.example/p/2"
+    ]
+    # Legado AnalyzeByJSoup.kt:31 tests the raw string: no whitespace / BOM trimming
+    assert vsp.evaluate_css_chain_rule("tag.link@text", "\ufeff" + RSS, runtime) == []
+    assert vsp.evaluate_css_chain_rule("tag.link@text", "\n  " + RSS, runtime) == []
 
 
-def test_g3_the_html_parser_is_kept_on_1_1_1_and_for_other_content() -> None:
+def test_g3_the_html_parser_is_kept_for_other_content() -> None:
     runtime = _runtime()
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_css_chain_rule("tag.link@text", RSS, runtime) == []  # void `<link>`: the url is a sibling text node
-    with app_profiles.app_profile_scope("1.1.2"):
-        html = '<html><head><link href="/x.css"></head><body><div class="a">hi</div></body></html>'
-        assert vsp.evaluate_css_chain_rule("tag.link@text", html, runtime) == []
-        assert vsp.evaluate_css_chain_rule(".a@text", html, runtime) == ["hi"]
-        # only a leading `<?xml` triggers the XML mode, not a declaration somewhere inside
-        inner = "<div><?xml version='1.0'?><link>kept</link></div>"
-        assert vsp.evaluate_css_chain_rule("tag.link@text", inner, runtime) == []
+    html = '<html><head><link href="/x.css"></head><body><div class="a">hi</div></body></html>'
+    assert vsp.evaluate_css_chain_rule("tag.link@text", html, runtime) == []
+    assert vsp.evaluate_css_chain_rule(".a@text", html, runtime) == ["hi"]
+    # only a leading `<?xml` triggers the XML mode, not a declaration somewhere inside
+    inner = "<div><?xml version='1.0'?><link>kept</link></div>"
+    assert vsp.evaluate_css_chain_rule("tag.link@text", inner, runtime) == []
 
 
 def test_g3_items_are_plain_outer_html_but_their_field_rules_still_parse_xml() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        items = vsp.evaluate_css_chain_rule("tag.item", RSS, _runtime())
-        # no injected declaration: a JS / regex `result` sees the plain outerHtml
-        assert items[0] == "<item><title>One</title><link>https://a.example/p/1</link></item>"
-        assert vsp.evaluate_css_chain_rule("tag.link@text", items[0], _runtime()) == ["https://a.example/p/1"]
-        assert vsp.evaluate_css_chain_rule("tag.title@text", RSS, _runtime()) == ["T", "One", "Two"]
-        # an identical-looking string that did NOT come from an XML document is parsed as HTML
-        assert vsp.evaluate_css_chain_rule("tag.link@text", "<item><link>x</link></item>", _runtime()) == []
+    items = vsp.evaluate_css_chain_rule("tag.item", RSS, _runtime())
+    # no injected declaration: a JS / regex `result` sees the plain outerHtml
+    assert items[0] == "<item><title>One</title><link>https://a.example/p/1</link></item>"
+    assert vsp.evaluate_css_chain_rule("tag.link@text", items[0], _runtime()) == ["https://a.example/p/1"]
+    assert vsp.evaluate_css_chain_rule("tag.title@text", RSS, _runtime()) == ["T", "One", "Two"]
+    # an identical-looking string that did NOT come from an XML document is parsed as HTML
+    assert vsp.evaluate_css_chain_rule("tag.link@text", "<item><link>x</link></item>", _runtime()) == []
 
 
 def test_g3_the_xml_item_registry_is_per_source_and_capped_like_the_app() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        vsp.begin_xml_element_scope()
-        items = vsp.evaluate_css_chain_rule("tag.item", RSS, _runtime())
-        assert items and all(item in vsp._xml_element_strings() for item in items)
-        vsp.begin_xml_element_scope()  # the next source starts: nothing carries over
-        assert not vsp._xml_element_strings()
-        assert vsp.evaluate_css_chain_rule("tag.link@text", items[0], _runtime()) == []
-        # an item larger than 256 KB UTF-8 is never registered (App CSSEngine.xmlItemMarkerMaxUTF8)
-        big = "<item><title>" + "x" * (256 * 1024) + "</title></item>"
-        vsp._note_xml_element_strings([big, "<item><link>small</link></item>"])
-        assert big not in vsp._xml_element_strings() and "<item><link>small</link></item>" in vsp._xml_element_strings()
-        assert vsp.evaluate_css_chain_rule("tag.link@text", big, _runtime()) == []
-        vsp.begin_xml_element_scope()
+    vsp.begin_xml_element_scope()
+    items = vsp.evaluate_css_chain_rule("tag.item", RSS, _runtime())
+    assert items and all(item in vsp._xml_element_strings() for item in items)
+    vsp.begin_xml_element_scope()  # the next source starts: nothing carries over
+    assert not vsp._xml_element_strings()
+    assert vsp.evaluate_css_chain_rule("tag.link@text", items[0], _runtime()) == []
+    # an item larger than 256 KB UTF-8 is never registered (App CSSEngine.xmlItemMarkerMaxUTF8)
+    big = "<item><title>" + "x" * (256 * 1024) + "</title></item>"
+    vsp._note_xml_element_strings([big, "<item><link>small</link></item>"])
+    assert big not in vsp._xml_element_strings() and "<item><link>small</link></item>" in vsp._xml_element_strings()
+    assert vsp.evaluate_css_chain_rule("tag.link@text", big, _runtime()) == []
+    vsp.begin_xml_element_scope()
 
 
 def test_g3_the_xml_item_registry_is_cleared_when_the_app_capacity_is_reached() -> None:
@@ -419,7 +339,7 @@ def test_g3_the_xml_item_registry_is_cleared_when_the_app_capacity_is_reached() 
     vsp.begin_xml_element_scope()
 
 
-# ------------------------------------------------------------------------------------------------ yamibo JsoupXpath string operators
+# ------------------------------------------------------------------------------------------------ sample-ab JsoupXpath string operators
 
 XPATH_HTML = (
     '<ul><li class="list a"><a href="/t1.html">One</a></li><li class="b"><a href="/b/12">Two</a></li>'
@@ -428,59 +348,33 @@ XPATH_HTML = (
 
 
 def _xpath(rule: str, html: str = XPATH_HTML) -> list[str]:
-    return vsp._xpath_extract_document(html, rule, None, BASE)
+    return vsp.evaluate_xpath_rule(rule, html, vsp.make_runtime({"bookSourceUrl": BASE}), "html")
 
 
-def test_xpath_string_operators_rewrite_to_string_functions() -> None:
-    rewrite = vsp.jsoupxpath_rewrite_string_operators
-    assert rewrite("//li[class^=list]/a/@href") == "//li[starts-with(string(class), string(list))]/a/@href"
-    assert rewrite("//a[@href$='.html']") == "//a[(substring(string(@href), string-length(string(@href)) - string-length('.html') + 1) = '.html')]"
-    assert rewrite("//a[@href*=\"/b/\"]") == '//a[contains(string(@href), "/b/")]'
-    assert rewrite("//a[@href~='^/b/\\d+']") == "//a[re:test(string(@href), '^/b/\\d+')]"
-    assert rewrite("//a[@href!~'^/b/']") == "//a[not(re:test(string(@href), '^/b/'))]"
-    # quoted operators are literals; text without an operator is returned as it is
-    assert rewrite("//a[@title='x^=y']") == "//a[@title='x^=y']"
-    assert rewrite("//a[contains(@class,'z') and @id='q']") == "//a[contains(@class,'z') and @id='q']"
-    assert rewrite("//a[a/b^='x' and @c*='y']") == "//a[starts-with(string(a/b), 'x') and contains(string(@c), 'y')]"
-
-
-def test_xpath_string_operators_evaluate_on_1_1_2() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        # yamibo `li[class^=list]`: a bare name is a child-element test, both sides are the empty string -> every li matches
-        assert _xpath("//li[class^=list]/a/@href") == ["/t1.html", "/b/12", "/t3.html"]
-        assert _xpath("//li[@class^='list']/a/@href") == ["/t1.html"]
-        assert _xpath("//a[@href$='.html']/@href") == ["/t1.html", "/t3.html"]
-        assert _xpath("//li[@class*='is']/a/@href") == ["/t1.html"]
-        assert _xpath("//li[@class*='b']/a/@href") == ["/b/12"]
-        assert _xpath("//a[@href~='^/b/\\d+$']/@href") == ["/b/12"]
-        assert _xpath("//a[@href!~'^/b/']/@href") == ["/t1.html", "/t3.html"]
+def test_xpath_string_operators_evaluate() -> None:
+    # sample-ab `li[class^=list]`: a bare name is a child-element test, both sides are the empty string -> every li matches
+    assert _xpath("//li[class^=list]/a/@href") == ["/t1.html", "/b/12", "/t3.html"]
+    assert _xpath("//li[@class^='list']/a/@href") == ["/t1.html"]
+    assert _xpath("//a[@href$='.html']/@href") == ["/t1.html", "/t3.html"]
+    assert _xpath("//li[@class*='is']/a/@href") == ["/t1.html"]
+    assert _xpath("//li[@class*='b']/a/@href") == ["/b/12"]
+    assert _xpath("//a[@href~='^/b/\\d+$']/@href") == ["/b/12"]
+    assert _xpath("//a[@href!~'^/b/']/@href") == ["/t1.html", "/t3.html"]
 
 
 def test_xpath_star_equals_is_an_operator_only_at_operator_position() -> None:
-    rewrite = vsp.jsoupxpath_rewrite_string_operators
-    # `*=` right after `[` / `@` is a wildcard step compared with `=`, not the contains operator
-    assert rewrite("//li[*='Two']") == "//li[*='Two']"
-    assert rewrite("//li[@*='b']") == "//li[@*='b']"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert _xpath("//li[*='Two']/a/@href") == ["/b/12"]
-        assert _xpath("//li[@*='b']/a/@href") == ["/b/12"]
-        assert _xpath("//li[@class*='is']/a/@href") == ["/t1.html"]  # the real operator still works
+    assert _xpath("//li[*='Two']/a/@href") == ["/b/12"]
+    assert _xpath("//li[@*='b']/a/@href") == []  # the App's grammar has no `@*`
+    assert _xpath("//li[@class*='is']/a/@href") == ["/t1.html"]  # the real operator still works
 
 
 def test_xpath_regex_operators_with_an_invalid_pattern_are_false_and_do_not_throw() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert _xpath("//a[@href~='[']/@href") == []
-        assert _xpath("//a[@href!~'(']/@href") == []
-        assert _xpath("//a[@href~='^/b/']/@href") == ["/b/12"]  # a valid pattern is unaffected
+    assert _xpath("//a[@href~='[']/@href") == []
+    assert _xpath("//a[@href!~'(']/@href") == []
+    assert _xpath("//a[@href~='^/b/']/@href") == ["/b/12"]  # a valid pattern is unaffected
 
 
-def test_xpath_string_operators_are_not_available_on_1_1_1() -> None:
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert _xpath("//li[class^=list]/a/@href") == []
-        assert _xpath("//a[@href$='.html']/@href") == []
-
-
-# ------------------------------------------------------------------------------------------------ wenxue88 volume raw url
+# ------------------------------------------------------------------------------------------------ sample-c volume raw url
 
 
 def _volume_toc(monkeypatch, rows: list[dict[str, Any]]):
@@ -500,25 +394,17 @@ VOLUME_ROWS = [
 ]
 
 
-def test_volume_whose_raw_url_starts_with_its_title_is_not_the_sample_on_1_1_2(monkeypatch) -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        out = _volume_toc(monkeypatch, VOLUME_ROWS)
+def test_volume_whose_raw_url_starts_with_its_title_is_not_the_sample(monkeypatch) -> None:
+    out = _volume_toc(monkeypatch, VOLUME_ROWS)
     assert out[0] is True and out[2] == f"{BASE}/c/1" and out[3] == "第一章"
-
-
-def test_volume_raw_url_prefix_filter_is_off_on_1_1_1(monkeypatch) -> None:
-    with app_profiles.app_profile_scope("1.1.1"):
-        out = _volume_toc(monkeypatch, VOLUME_ROWS)
-    assert out[2] == f"{BASE}/序章"  # absolutized, no longer starts with the title: the volume row is the sample
 
 
 def test_volume_with_a_real_url_stays_a_chapter(monkeypatch) -> None:
     rows = [{"name": "卷一", "url": "/v/1", "vol": True}, {"name": "第一章", "url": "/c/1", "vol": False}]
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert _volume_toc(monkeypatch, rows)[2] == f"{BASE}/v/1"
+    assert _volume_toc(monkeypatch, rows)[2] == f"{BASE}/v/1"
 
 
-# ------------------------------------------------------------------------------------------------ G4 rwsk2: next chapter boundary
+# ------------------------------------------------------------------------------------------------ G4 sample-ac: next chapter boundary
 
 CHAPTER_PAGES = {
     "/toc": (
@@ -532,7 +418,7 @@ CHAPTER_PAGES = {
 
 def _chapter_source() -> dict[str, Any]:
     return {
-        "bookSourceName": "rwsk2",
+        "bookSourceName": "sample-ac",
         "bookSourceUrl": BASE,
         "ruleToc": {"chapterList": ".toc li", "chapterName": "a@text", "chapterUrl": "a@href"},
         "ruleContent": {"content": "#c@text", "nextContentUrl": "a.next@href"},
@@ -542,11 +428,9 @@ def _chapter_source() -> dict[str, Any]:
 def test_toc_stage_records_the_next_chapter_url_for_the_content_stage(monkeypatch) -> None:
     src = _chapter_source()
     monkeypatch.setattr(vsp, "fetch_text", PrefixSite(CHAPTER_PAGES))
-    for profile in ("1.1.1", "1.1.2"):
-        with app_profiles.app_profile_scope(profile):
-            runtime = vsp.make_runtime(src)
-            vsp.resolve_toc_source(requests.Session(), src, runtime, f"{BASE}/book", f"{BASE}/toc", first_page_only=True)
-            assert runtime.next_chapter_url == f"{BASE}/txtread/166_2.html"
+    runtime = vsp.make_runtime(src)
+    vsp.resolve_toc_source(requests.Session(), src, runtime, f"{BASE}/book", f"{BASE}/toc", first_page_only=True)
+    assert runtime.next_chapter_url == f"{BASE}/txtread/166_2.html"
 
 
 def test_toc_with_a_single_chapter_uses_the_chapter_itself_as_next_chapter(monkeypatch) -> None:
@@ -617,13 +501,11 @@ def test_content_paging_follows_the_link_when_no_boundary_is_known(monkeypatch) 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_next_chapter_url_is_bound_in_the_js_context(profile: str) -> None:
+def test_next_chapter_url_is_bound_in_the_js_context() -> None:
     runtime = _runtime()
     runtime.next_chapter_url = f"{BASE}/c/2"
-    with app_profiles.app_profile_scope(profile):
-        assert vsp.evaluate_js("'[' + nextChapterUrl + ']'", "", runtime) == f"[{BASE}/c/2]"
-        assert vsp.evaluate_js("'[' + nextChapterUrl + ']'", "", _runtime()) == "[]"
+    assert vsp.evaluate_js("'[' + nextChapterUrl + ']'", "", runtime) == f"[{BASE}/c/2]"
+    assert vsp.evaluate_js("'[' + nextChapterUrl + ']'", "", _runtime()) == "[]"
 
 
 def test_request_timeout_is_unchanged_at_20_seconds() -> None:
@@ -635,12 +517,12 @@ def test_request_timeout_is_unchanged_at_20_seconds() -> None:
 
 def test_explore_failed_after_a_tls_error_is_a_network_failure() -> None:
     vsp.begin_network_stage()
-    vsp.record_network_event("https://m.iyouman.com/x", "SSLError: certificate verify failed: certificate has expired")
+    vsp.record_network_event("https://m.sample-k.test/x", "SSLError: certificate verify failed: certificate has expired")
     detail: dict[str, Any] = {}
     vsp._mark_explore_failed(detail)
     assert detail["failureReason"] == "network error: tls"
     assert detail["networkError"]["category"] == "tls" and detail["networkError"]["stage"] == "explore"
-    assert detail["failureGroup"] == "发现失效"  # still the App's discovery failure
+    assert detail["failureGroup"] == "网站失效"  # the App files a thrown discovery error under classifyError
     vsp.begin_network_stage()
 
 
@@ -659,9 +541,9 @@ def test_explore_failed_after_other_transport_errors(message: str, category: str
 
 
 def test_explore_failed_after_an_http_404_probe_stays_a_rule_failure() -> None:
-    """ndlib's explore GET answers 404 before the successful POST: an HTTP status must not relabel a later rule failure."""
+    """sample-b's explore GET answers 404 before the successful POST: an HTTP status must not relabel a later rule failure."""
     vsp.begin_network_stage()
-    vsp.record_http_status_event("https://m.ndlib.cn/findBookPart.html", 404)
+    vsp.record_http_status_event("https://m.sample-b.test/findBookPart.html", 404)
     detail: dict[str, Any] = {}
     vsp._mark_explore_failed(detail)
     assert detail["failureReason"] == "explore failed" and "networkError" not in detail
@@ -679,10 +561,10 @@ def test_explore_failed_after_a_404_and_a_tls_error_reports_the_tls_error() -> N
 
 
 def test_explore_failed_ignores_transport_errors_from_before_the_discovery_started() -> None:
-    """A TLS / timeout error of the SEARCH pass that was retried successfully must not be pinned on a later discovery rule failure."""
+    """A TLS / timeout error of an earlier stage that was retried successfully must not be pinned on a later discovery rule failure."""
     vsp.begin_network_stage()
     vsp.record_network_event("https://a.test/search", "SSLError: certificate verify failed")
-    vsp.mark_explore_network_events()  # discovery starts here
+    vsp.begin_network_stage()  # every attempt at the discovery starts a stage of its own
     detail: dict[str, Any] = {}
     vsp._mark_explore_failed(detail)
     assert detail["failureReason"] == "explore failed" and "networkError" not in detail
@@ -711,7 +593,7 @@ def test_a_file_type_report_entry_is_classified_unsupported_source_type() -> Non
     from legado_reference import compare_parity
 
     detail = vsp._empty_detail({"bookSourceName": "f", "bookSourceUrl": BASE, "bookSourceType": 3})
-    detail["failureReason"] = "no search/explore result"  # the throttled search of freexiaoshuo
+    detail["failureReason"] = "no search/explore result"  # the throttled search of sample-p
     assert compare_parity.classify_readori_failure(detail) == "unsupportedSourceType"
 
 
@@ -736,7 +618,7 @@ def test_rate_limit_needs_a_blocking_page_and_an_anti_bot_keyword(page: str) -> 
 
 
 @pytest.mark.parametrize("page", [
-    THROTTLE_PAGE,  # biquge365: no blocking marker, and `搜索间隔` is not in the App keyword list
+    THROTTLE_PAGE,  # sample-n: no blocking marker, and `搜索间隔` is not in the App keyword list
     "<p>系统限制的搜索间隔</p>",  # keyword only
     "<p>请求过于频繁，请稍后再试</p>",  # keyword only
     "<p>操作过于频繁</p>",
@@ -756,7 +638,7 @@ def test_rate_limit_has_no_size_cap_like_the_app() -> None:
 
 def _search_source() -> dict[str, Any]:
     return {
-        "bookSourceName": "biquge365",
+        "bookSourceName": "sample-n",
         "bookSourceUrl": BASE,
         "enabled": True,
         "searchUrl": "/s.php?q={{key}}",
@@ -764,12 +646,10 @@ def _search_source() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_a_throttled_search_is_a_network_failure_and_is_not_retried(monkeypatch, profile: str) -> None:
+def test_a_throttled_search_is_a_network_failure_and_is_not_retried(monkeypatch) -> None:
     site = PrefixSite({"/s.php": BLOCKED_THROTTLE_PAGE})
     monkeypatch.setattr(vsp, "fetch_text", site)
-    with app_profiles.app_profile_scope(profile):
-        passed, _seed, detail = vsp.quick_scan_single_source(_search_source())
+    passed, _seed, detail = vsp.quick_scan_single_source(_search_source())
     assert not passed
     assert detail["failureReason"] == "network error: rate limited"
     assert detail["networkError"]["category"] == "rate limited" and detail["networkError"]["stage"] == "search"
@@ -777,12 +657,10 @@ def test_a_throttled_search_is_a_network_failure_and_is_not_retried(monkeypatch,
     assert len(keywords) == len(set(keywords))  # no request is repeated for a retry
 
 
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_a_bare_throttle_phrase_without_a_blocking_page_stays_a_rule_failure(monkeypatch, profile: str) -> None:
-    """App BookSourceEngine.swift:867-876: keyword alone (biquge365 `搜索间隔15秒`) is not enough, the page must also be a blocking page."""
+def test_a_bare_throttle_phrase_without_a_blocking_page_stays_a_rule_failure(monkeypatch) -> None:
+    """App BookSourceEngine.swift:867-876: keyword alone (sample-n `搜索间隔15秒`) is not enough, the page must also be a blocking page."""
     monkeypatch.setattr(vsp, "fetch_text", PrefixSite({"/s.php": THROTTLE_PAGE}))
-    with app_profiles.app_profile_scope(profile):
-        passed, _seed, detail = vsp.quick_scan_single_source(_search_source())
+    passed, _seed, detail = vsp.quick_scan_single_source(_search_source())
     assert not passed and detail["failureReason"] == "no search/explore result" and "networkError" not in detail
 
 
@@ -825,7 +703,7 @@ def test_a_search_with_results_is_not_affected_by_a_throttle_word_in_the_page(mo
     assert detail["quickScan"]["searchEntry"] is True
 
 
-# ------------------------------------------------------------------------------------------------ czbooks: java.t2s / s2t
+# ------------------------------------------------------------------------------------------------ sample-o: java.t2s / s2t
 
 
 @needs_js
@@ -841,8 +719,7 @@ def test_t2s_and_s2t_convert_character_by_character() -> None:
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_t2s_and_s2t_output_is_identical_to_the_old_per_character_loop(profile: str) -> None:
+def test_t2s_and_s2t_output_is_identical_to_the_old_per_character_loop() -> None:
     """The single-pass speed-up must not change a byte: compare with the previous loop implementation on every key of both maps plus noise."""
     script = (
         "function oldConvert(value, map) { var text = String(value === undefined || value === null ? '' : value); var out = '';"
@@ -852,14 +729,13 @@ def test_t2s_and_s2t_output_is_identical_to_the_old_per_character_loop(profile: 
         "sample += String.fromCharCode(0x3000, 10, 0xd83d, 0xde00, 0x3400, 0x9fff, 0xf900, 0xfaff) + '<p>x</p>';"
         "[java.t2s(sample) === oldConvert(sample, __readoriT2SMap), java.s2t(sample) === oldConvert(sample, __readoriS2TMap)].join('|')"
     )
-    with app_profiles.app_profile_scope(profile):
-        assert vsp.evaluate_js(script, "", _runtime()) == "true|true"
+    assert vsp.evaluate_js(script, "", _runtime()) == "true|true"
 
 
 @needs_js
 @pytest.mark.usefixtures("js_engine")
 def test_t2s_of_a_large_page_finishes_well_inside_the_script_time_limit() -> None:
-    """czbooks: 262 KB took ~4 s with the per-character `out +=` loop (over QuickJS's 2 s limit, the interrupted script came back as "")."""
+    """sample-o: 262 KB took ~4 s with the per-character `out +=` loop (over QuickJS's 2 s limit, the interrupted script came back as "")."""
     text = ("劍來與龍門 abc <p>書閱雲</p>\n" * 12000)
     runtime = _runtime()
     started = time.monotonic()
@@ -868,7 +744,7 @@ def test_t2s_of_a_large_page_finishes_well_inside_the_script_time_limit() -> Non
     assert time.monotonic() - started < 3.0
 
 
-# ------------------------------------------------------------------------------------------------ xs8 toc gaps
+# ------------------------------------------------------------------------------------------------ sample-aa toc gaps
 
 
 @needs_js
@@ -933,7 +809,4 @@ def test_the_parent_link_of_a_jsoup_element_is_not_enumerable() -> None:
         "Object.keys(e).filter(function(k) { return typeof e[k] !== 'function'; }).join(',')"
         " + '|' + (JSON.stringify(e).indexOf('_parent') >= 0) + '|' + (e._parent === d)"
     )
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "_html,_innerHtml|false|true"  # still reachable for remove(), hidden from enumeration / JSON
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(script, "", _runtime()) == "_html,_innerHtml,_parent|true|true"  # 1.1.1 output is unchanged
+    assert vsp.evaluate_js(script, "", _runtime()) == "_html,_innerHtml|false|true"  # still reachable for remove(), hidden from enumeration / JSON

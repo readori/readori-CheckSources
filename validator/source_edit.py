@@ -393,6 +393,89 @@ def _codes_from_changes(changes: Iterable[dict[str, Any]]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Groups and tags of many sources at once (App GroupEditDraft.swift, R342)
+# ---------------------------------------------------------------------------
+
+GROUP_PATH = "bookSourceGroup"  # several names in one text
+TAG_PATH = "customTag"  # the App's own field: one name, compared as a whole
+COMMENT_PATH = "bookSourceComment"  # holds the check's error text; goes together with a check's tag
+# The tags a check writes, spaces left out (GroupNameRules.isValidationTag).  「⚠️ 慎用」 is the user's own.
+CHECK_TAGS = {tag.replace(" ", "") for tag in (
+    "✅ 验证通过", "⚠️ 抓取异常", "⚠️ 详情异常", "⚠️ 正文异常", "❌ 无法访问", "⚠️ 需要登录/验证", "⚠️ 可以阅读，发现失效")}
+# BookSource.healthStatus reads a check result from a tag with one of these in it.
+TAG_STATUS_WORDS = ("✅", "❌", "⚠", "无法访问", "验证通过", "pass", "超时", "部分", "partial", "失效", "fail", "反爬", "TLS", "404", "网站")
+
+
+def label_names(path: str, raw: Any) -> list[str]:
+    if path == GROUP_PATH:
+        return app_profiles.group_names(raw)
+    return [raw.strip()] if isinstance(raw, str) and raw.strip() else []
+
+
+def is_status_label(path: str, name: str) -> bool:
+    """Written by a check: can be taken off, not renamed (GroupNameKind.isLocked)."""
+    return "".join(name.split()) in CHECK_TAGS if path == TAG_PATH else app_profiles.is_validation_group(name)
+
+
+def is_reserved_label(path: str, name: str) -> bool:
+    """The App would read it as a check result, so nothing can be renamed to it (GroupNameKind.issue)."""
+    return any(word in name for word in TAG_STATUS_WORDS) if path == TAG_PATH else app_profiles.is_validation_group(name)
+
+
+def label_counts(docs: Iterable[SourceDocument], path: str) -> list[dict[str, Any]]:
+    """``[{"name", "count", "locked"}]``, the names most sources have first, those of a check last."""
+    counts: dict[str, int] = {}
+    for doc in docs:
+        for name in label_names(path, doc.working.get(path)):
+            counts[name] = counts.get(name, 0) + 1
+    labels = [{"name": name, "count": count, "locked": is_status_label(path, name)} for name, count in counts.items()]
+    return sorted(labels, key=lambda label: (label["locked"], -label["count"]))
+
+
+def check_label_edits(path: str, edits: Any) -> dict[str, str | None]:
+    """``{name now: new name, or None to take it off}``, trimmed.  Raises ``ValueError`` for a name that cannot be used."""
+    checked: dict[str, str | None] = {}
+    what = "标签" if path == TAG_PATH else "分组名"
+    for old, new in (edits if isinstance(edits, dict) else {}).items():
+        if new is None:
+            checked[old] = None
+            continue
+        name = new.strip() if isinstance(new, str) else ""
+        if name == old:
+            continue
+        if not name:
+            raise ValueError(f"{what}不能为空")
+        if path == GROUP_PATH and app_profiles.group_names(name) != [name]:
+            raise ValueError(f"分组名不能含逗号或分号：{name}")
+        if is_status_label(path, old):
+            raise ValueError(f"「{old}」是校验写入的，只能移除，不能改名")
+        if is_reserved_label(path, name):
+            raise ValueError(f"「{name}」是校验结果用的，请换一个")
+        checked[old] = name
+    return checked
+
+
+def relabelled(path: str, raw: Any, edits: dict[str, str | None]) -> str | None:
+    """The new text of the field (``""``: nothing left), or ``None`` when no name of it changes.  Every name is looked up
+    once by what it is now, so two names can be swapped; equal results become one."""
+    names = label_names(path, raw)
+    result = list(dict.fromkeys(new for new in (edits.get(name, name) for name in names) if new is not None))
+    return None if result == names else ",".join(result)
+
+
+def label_changes(source: dict[str, Any], groups: dict[str, str | None], tags: dict[str, str | None]) -> dict[str, str | None]:
+    """``{path: new text, or None to delete the field}`` for one source.  Taking off a check's tag also takes off its
+    groups and its error text, like the App (BookSourceService.replaceTag)."""
+    changes = {path: text or None for path, edits in ((GROUP_PATH, groups), (TAG_PATH, tags))
+               if (text := relabelled(path, source.get(path), edits)) is not None}
+    if TAG_PATH in changes and changes[TAG_PATH] is None and is_status_label(TAG_PATH, source[TAG_PATH]):
+        before = {path: changes.get(path, source.get(path)) for path in (GROUP_PATH, COMMENT_PATH)}
+        after = app_profiles.without_validation_marks(before)
+        changes.update({path: after[path] or None for path in before if after[path] != before[path]})
+    return changes
+
+
+# ---------------------------------------------------------------------------
 # // Fixed: comment
 # ---------------------------------------------------------------------------
 
@@ -456,10 +539,10 @@ def _entry_changed(entry: dict[str, Any]) -> bool:
     return bool(entry.get("changes"))
 
 
-def _entry_passed(entry: dict[str, Any]) -> bool:
+def _entry_passed(entry: dict[str, Any], include_readable: bool = False) -> bool:
     after = entry.get("after")
     if isinstance(after, dict):
-        return bool(after.get("passed")) or after.get("verdict") in ("pass", "passed")
+        return bool(after.get("passed")) or after.get("verdict") in ("pass", "passed", *(("readable",) if include_readable else ()))
     return False
 
 
@@ -476,12 +559,14 @@ def _entry_codes(entry: dict[str, Any]) -> list[str]:
 
 def export_sources(docs: Iterable[Any], *, only_changed: bool = False, only_passed: bool = False,
                    keep_source_url: bool = False, stamp: bool = False,
-                   now: datetime | None = None) -> list[dict[str, Any]]:
+                   now: datetime | None = None, include_readable: bool = True) -> list[dict[str, Any]]:
     """Cleaned working sources, in input order.
 
     * key order of the original is kept; new keys are appended;
-    * ``__readoriValidation`` is removed; no validation tag is written (``customTag`` /
-      ``bookSourceGroup`` stay exactly as edited);
+    * ``__readoriValidation`` is removed; no validation tag is written, and the groups and ``// Error:`` notes an earlier
+      validation left are taken out (App ``removingValidationMarks``); everything else stays exactly as edited;
+    * ``only_passed`` keeps the sources that can be used: also those that can be read while only their discovery is broken
+      (verdict ``readable``), unless ``include_readable`` is off;
     * ``keep_source_url`` restores the original ``bookSourceUrl`` (a domain-migration fix then
       does not create a new source in the App);
     * ``stamp`` adds the ``// Fixed:`` comment + ``lastUpdateTime`` to changed sources.
@@ -495,9 +580,9 @@ def export_sources(docs: Iterable[Any], *, only_changed: bool = False, only_pass
         changed = _entry_changed(entry)
         if only_changed and not changed:
             continue
-        if only_passed and not _entry_passed(entry):
+        if only_passed and not _entry_passed(entry, include_readable):
             continue
-        source = copy.deepcopy(entry.get("working") or {})
+        source = app_profiles.without_validation_marks(copy.deepcopy(entry.get("working") or {}))
         source.pop(INTERNAL_KEY, None)
         original = entry.get("original")
         if keep_source_url and isinstance(original, dict) and "bookSourceUrl" in original:
@@ -528,7 +613,7 @@ def _result_summary(result: Any) -> dict[str, Any] | None:
     }
 
 
-def build_fix_report(entries: Iterable[Any], *, app_version: str = "1.1.1",
+def build_fix_report(entries: Iterable[Any], *,
                      now: datetime | None = None, keep_source_url: bool = False) -> dict[str, Any]:
     """``readori.fix-report/1``.  ``bookSourceUrl`` is the new (working) value and
     ``originalBookSourceUrl`` the old one, so a domain migration can be mapped back."""
@@ -563,7 +648,7 @@ def build_fix_report(entries: Iterable[Any], *, app_version: str = "1.1.1",
     return {
         "schema": REPORT_SCHEMA,
         "generatedAt": la_iso(now),
-        "appVersion": app_version,
+        "appVersion": app_profiles.APP_VERSION,
         "tool": TOOL_NAME,
         "sources": sources,
     }

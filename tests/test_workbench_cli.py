@@ -19,6 +19,7 @@ import pytest
 
 import debug_fixture_site as fixture_site
 import source_validator_cli
+from validator import app_profiles
 from validator import workbench_cli as wb
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,9 +86,9 @@ def test_batch_help_keeps_its_flags_and_hides_the_workbench() -> None:
                           encoding="utf-8", errors="replace", timeout=60)
     assert proc.returncode == 0
     for flag in ("--input", "--report-path", "--validated-output", "--workers", "--quick-timeout", "--rounds",
-                 "--min-pass-rounds", "--source-timeout", "--app-version", "--block-private-network", "--pipeline"):
+                 "--min-pass-rounds", "--source-timeout", "--block-private-network", "--pipeline"):
         assert flag in proc.stdout, flag
-    assert "validate-one" not in proc.stdout
+    assert "validate-one" not in proc.stdout and "--app-version" not in proc.stdout
 
 
 @pytest.mark.parametrize("command", ["debug", "test-rule", "fix", "validate-one", "export"])
@@ -95,7 +96,7 @@ def test_subcommand_help_runs(command: str) -> None:
     proc = subprocess.run([sys.executable, str(CLI), command, "--help"], cwd=ROOT, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=60)
     assert proc.returncode == 0
-    assert "--source" in proc.stdout and "--app-version" in proc.stdout
+    assert "--source" in proc.stdout and "--app-version" not in proc.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -104,9 +105,9 @@ def test_subcommand_help_runs(command: str) -> None:
 
 def _rows() -> list[dict]:
     return [
-        {"bookSourceName": "笔趣阁", "bookSourceUrl": "https://a.test"},
-        {"bookSourceName": "笔趣阁二站", "bookSourceUrl": "https://b.test/"},
-        {"bookSourceName": "起点", "bookSourceUrl": "https://c.test#tag"},
+        {"bookSourceName": "灯塔书屋", "bookSourceUrl": "https://a.test"},
+        {"bookSourceName": "灯塔书屋二站", "bookSourceUrl": "https://b.test/"},
+        {"bookSourceName": "海角书馆", "bookSourceUrl": "https://c.test#tag"},
     ]
 
 
@@ -115,13 +116,13 @@ def test_select_source_precedence_and_ambiguity() -> None:
     assert wb.select_source(rows, "https://a.test")[0] == 0           # exact URL
     assert wb.select_source(rows, "https://b.test")[0] == 1           # normalized (trailing slash)
     assert wb.select_source(rows, "https://c.test")[0] == 2           # effective base URL (fragment removed)
-    assert wb.select_source(rows, "笔趣阁")[0] == 0                   # exact name beats substring
-    assert wb.select_source(rows, "起")[0] == 2                       # unique substring
+    assert wb.select_source(rows, "灯塔书屋")[0] == 0                   # exact name beats substring
+    assert wb.select_source(rows, "海")[0] == 2                       # unique substring
     assert wb.select_source(rows, index=1)[0] == 1
     assert wb.select_source(rows[:1])[0] == 0                         # a single source needs no selector
     with pytest.raises(wb.CliError) as ambiguous:
-        wb.select_source(rows, "笔趣")                                # two substring hits
-    assert "笔趣阁二站" in str(ambiguous.value) and ambiguous.value.code == 2
+        wb.select_source(rows, "灯塔")                                # two substring hits
+    assert "灯塔书屋二站" in str(ambiguous.value) and ambiguous.value.code == 2
     with pytest.raises(wb.CliError):
         wb.select_source(rows)                                        # several sources, no selector
     with pytest.raises(wb.CliError):
@@ -129,7 +130,7 @@ def test_select_source_precedence_and_ambiguity() -> None:
     with pytest.raises(wb.CliError):
         wb.select_source(rows, index=9)
     with pytest.raises(wb.CliError):
-        wb.select_source(rows, "笔趣阁", index=0)
+        wb.select_source(rows, "灯塔书屋", index=0)
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +173,7 @@ def test_debug_json_summary_goes_to_stdout_log_to_stderr(files, capsys) -> None:
 def test_debug_auto_key_runs_the_validation_chain(files, capsys) -> None:
     code, out, _err = run(["debug", files.good], capsys)
     assert code == 0
-    assert "✓ 校验结论：可用 · App 1.1.1" in out
+    assert "✓ 校验结论：可用" in out and app_profiles.APP_RULES_TEXT in out
 
 
 def test_debug_failing_source_exits_1(files, capsys) -> None:
@@ -217,11 +218,9 @@ def test_validate_one_needs_interaction_exits_3(site, tmp_path, capsys) -> None:
     src["loginCheckJs"] = "java.startBrowserAwait('https://x.test/verify','验证');result"
     path = tmp_path / "interactive.json"
     path.write_text(json.dumps(src, ensure_ascii=False), encoding="utf-8")
-    code, out, _err = run(["validate-one", path, "--app-version", "1.1.2"], capsys)
+    code, out, _err = run(["validate-one", path], capsys)
     assert code == 3
     assert "需要登录/验证" in out
-    code111, _out, _err = run(["validate-one", path, "--app-version", "1.1.1"], capsys)
-    assert code111 == 1  # the public build rejects such a source instead of asking for interaction
 
 
 # ---------------------------------------------------------------------------
@@ -230,16 +229,17 @@ def test_validate_one_needs_interaction_exits_3(site, tmp_path, capsys) -> None:
 
 def test_validate_one_pass_and_fail(files, capsys) -> None:
     code, out, _err = run(["validate-one", files.good], capsys)
-    assert code == 0 and out.startswith("✓ 可用 · App 1.1.1") and "搜索✓ 详情✓ 目录✓ 正文✓" in out
+    assert code == 0 and out.startswith("✓ 可用") and app_profiles.APP_RULES_TEXT in out and "搜索✓ 详情✓ 目录✓ 正文✓" in out
     code, out, _err = run(["validate-one", files.toc_broken], capsys)
     assert code == 1 and "toc failed" in out and "目录✗" in out
 
 
-def test_validate_one_json_trace_and_both_versions(files, capsys) -> None:
+def test_validate_one_json_and_an_ignored_app_version(files, capsys) -> None:
     code, out, err = run(["validate-one", files.good, "--json", "--trace", "--app-version", "both"], capsys)
     assert code == 0
     summary = json.loads(out)
-    assert set(summary["results"]) == {"1.1.1", "1.1.2"} and summary["compatibility"] == "两版均可用"
+    assert summary["verdict"] == "pass" and "results" not in summary and "compatibility" not in summary
+    assert app_profiles.APP_VERSION_OPTION_NOTICE in err  # an old script: explained, ignored
     assert "校验结论" in err  # --trace log goes to stderr next to --json
     code, out, _err = run(["validate-one", files.good, "--jsonl", "--trace"], capsys)
     lines = [json.loads(line) for line in out.splitlines() if line.strip()]

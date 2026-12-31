@@ -140,11 +140,6 @@ Each task output is an importable one-source JSON array:
 - `batch-output/*.source.json`
 - `batch-output/batch.report.json`
 
-The repository also includes real-site templates:
-
-- `examples/batch-input.real.json`
-- `examples/batch-command.real.txt`
-
 ## 6. Source-Package Repair
 
 Repair a local package:
@@ -160,17 +155,8 @@ Fetch and repair remote public package URLs:
 
 ```bash
 python capture.py \
-  --source-url https://legado.aoaostar.com/sources/71e56d4f.json \
-  --source-url https://legado.aoaostar.com/sources/2a1f129b.json \
-  --package-output output/public-sources.repaired.json \
-  --report output/public-sources.report.json
-```
-
-Use the built-in public package URL list:
-
-```bash
-python capture.py \
-  --public-sources \
+  --source-url https://sources.example.com/a.json \
+  --source-url https://sources.example.com/b.json \
   --package-output output/public-sources.repaired.json \
   --report output/public-sources.report.json
 ```
@@ -180,7 +166,7 @@ Discover public package URLs from public index pages before repair:
 ```bash
 python capture.py \
   --discover-public-sources \
-  --public-source-index-url https://legado.aoaostar.com/ \
+  --public-source-index-url https://sources.example.com/ \
   --discover-limit 80 \
   --usable-only \
   --package-output output/public-sources.discovered.usable.json \
@@ -188,14 +174,14 @@ python capture.py \
 ```
 
 Discovery extracts JSON package links from `href`, `src`, common `data-*`
-attributes, and embedded script strings, then merges them with the built-in
-public package list before dedupe and static validation.
+attributes, and embedded script strings, then dedupes and validates them
+statically. There is no built-in list of sites: name the index pages yourself.
 
 Only output records that pass static validation:
 
 ```bash
 python capture.py \
-  --public-sources \
+  --source-url https://sources.example.com/a.json \
   --usable-only \
   --package-output output/public-sources.usable.json \
   --report output/public-sources.usable.report.json
@@ -235,7 +221,6 @@ Static checks include:
 - `--batch-output-dir`: batch output directory; default `batch-output`.
 - `--repair-file`: local source JSON package to repair; repeatable.
 - `--source-url`: remote source package URL to fetch and repair; repeatable.
-- `--public-sources`: use the built-in public package URL list.
 - `--discover-public-sources`: crawl public source index pages for JSON package
   links before repair.
 - `--public-source-index-url`: public index page used by

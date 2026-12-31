@@ -1,7 +1,7 @@
 """R146 book-source debug engine: single-step debugging, single-source re-validation, before/after comparison.
 
 * ``validate_one`` - the batch pipeline (quick scan -> full chain -> optional stability rounds) for exactly one
-  source, with the same timeouts, App-profile handling and verdict logic as ``_run_staged_stages``.
+  source, with the same timeouts and verdict logic as ``_run_staged_stages``.
 * ``debug_source`` - Legado / App style debug run for one key (keyword, discovery URL, detail / toc / content URL, or
   empty = the full validation chain) that streams events and keeps every raw response.
 * ``compare_sources`` - run ``validate_one`` on the original and the edited source, one after the other.
@@ -13,6 +13,7 @@ content was saved), and attaches the human readable ``text`` (``render_event``; 
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
@@ -21,7 +22,6 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
-from urllib.parse import urljoin
 
 try:  # package import (CLI / PyInstaller) or top-level import (scripts / tests)
     from . import app_profiles, debug_trace, rule_tester  # type: ignore[attr-defined]
@@ -35,7 +35,6 @@ except ImportError:  # pragma: no cover - exercised only outside the package
 log = logging.getLogger(__name__)
 
 DebugCancelled = debug_trace.DebugCancelled
-DEFAULT_APP_VERSION = app_profiles.DEFAULT_APP_VERSION
 
 VALUE_LIMIT = 2000
 PICK_LIST_LIMIT = 50
@@ -50,7 +49,8 @@ FIELD_ZH = {
     "nextContentUrl": "正文下一页", "replaceRegex": "正文净化", "webJs": "webJs",
     "updateTime": "更新时间", "isVolume": "是否卷名", "isVip": "是否 VIP", "isPay": "是否付费",
 }
-VERDICT_ZH = {"pass": "可用", "invalid": "失效", "needsInteraction": "需要登录/验证", "timeout": "超时"}
+VERDICT_ZH = {"pass": "可用", "readable": app_profiles.READABLE_ZH, "invalid": "失效", "needsInteraction": "需要登录/验证", "timeout": "超时",
+              "needsAppCheck": "需在 App 确认"}
 KEY_KIND_ZH = {"auto": "完整校验", "search": "关键词", "explore": "发现", "info": "详情", "toc": "目录", "content": "正文"}
 STAGE_ZH = {"search": "搜索页", "explore": "发现页", "info": "详情页", "toc": "目录页", "content": "正文页"}
 
@@ -67,6 +67,7 @@ _FAILURE_GROUPS: list[tuple[str, str]] = [
     ("content failed", "正文失效"),
     ("content rule empty", "正文失效"),
     ("js error", "js失效"),
+    ("needs app check", "需在 App 确认"),
     ("webview/paid content", "需要登录/验证"),
     ("interactive verification required", "需要登录/验证"),
     ("app import rejects source", "App 导入拒绝"),
@@ -99,6 +100,11 @@ def failure_group_zh(reason: str, detail: dict[str, Any] | None = None) -> str:
     return ""
 
 
+def _readable_text(group: Any) -> str:
+    """App `stageLabel` of a source that can be read: 可以阅读，<分组>."""
+    return f"可以阅读，{group or '发现失效'}"
+
+
 # ---------------------------------------------------------------------------
 # Debug key
 # ---------------------------------------------------------------------------
@@ -128,17 +134,17 @@ def parse_debug_key(raw: str, base_url: str) -> DebugKey:
         url = url.strip()
         if not url:
             raise ValueError("发现调试的格式是「标题::链接」，链接不能为空")
-        return DebugKey("explore", urljoin(base_url, url) if base_url else url, title.strip())
+        return DebugKey("explore", app_profiles.join_url(base_url, url) if base_url else url, title.strip())
     if key.startswith("++"):
         url = key[2:].strip()
         if not url:
             raise ValueError("目录调试的格式是「++目录链接」，链接不能为空")
-        return DebugKey("toc", urljoin(base_url, url) if base_url else url)
+        return DebugKey("toc", app_profiles.join_url(base_url, url) if base_url else url)
     if key.startswith("--"):
         url = key[2:].strip()
         if not url:
             raise ValueError("正文调试的格式是「--正文链接」，链接不能为空")
-        return DebugKey("content", urljoin(base_url, url) if base_url else url)
+        return DebugKey("content", app_profiles.join_url(base_url, url) if base_url else url)
     return DebugKey("search", key)
 
 
@@ -377,10 +383,10 @@ def _fmt_size(size: Any) -> str:
     return f"{number / 1024 / 1024:.1f}MB"
 
 
-def render_header(src: dict[str, Any], version: str, key: DebugKey | None) -> str:
+def render_header(src: dict[str, Any], key: DebugKey | None) -> str:
     name = str(src.get("bookSourceName") or "")
     url = str(src.get("bookSourceUrl") or "")
-    text = f"书源：{name}（{url}） · App {version}"
+    text = f"书源：{name}（{url}） · {app_profiles.APP_RULES_TEXT}"
     if key is None or key.kind == "auto":
         return text + " · 完整校验"
     return text + f" · {KEY_KIND_ZH.get(key.kind, key.kind)} {key.value}"
@@ -395,6 +401,8 @@ _WARN_TEXT = {
     "no_request": "⚠ 搜索链接规则没有生成请求（关键词 {value}）",
     "webview_deferred": "⚠ 正文页要靠浏览器渲染后才有内容：{url}",
     "content_error_json": "⚠ 正文接口返回了错误 JSON：{url}",
+    "search_interval": "⚠ {value}：{url}",
+    "toc_incomplete": "⚠ {value}（不影响通过）",
     "access_gated": "⚠ 正文只是「请升级 App / 需要权限」之类的提示：{url}",
 }
 
@@ -415,7 +423,7 @@ def render_event(event: dict[str, Any], session: Any = None) -> str:
         if stage == "quick-scan":
             lines = ["▶ 快速扫描（连通性 + 搜索入口）"]
         elif stage == "full-validation":
-            lines = ["▶ 完整校验（搜索 → 详情 → 目录 → 正文）"]
+            lines = ["▶ 完整校验（搜索 → 详情 → 目录 → 正文，最后是发现）"]
         elif stage == "explore" and url:
             lines = [f"⇒开始访问发现页:{url}"]
         elif stage == "info":
@@ -515,9 +523,10 @@ def render_event(event: dict[str, Any], session: Any = None) -> str:
     elif kind == "verdict":
         ok = event.get("state") == 1000
         if data.get("scope") == "validation":
-            version = data.get("version") or ""
-            if ok:
-                lines = [f"✓ 校验结论：可用 · App {version}"]
+            if data.get("verdict") == "readable":
+                lines = [f"⚠ 校验结论：{_readable_text(data.get('failureGroupZh'))}；搜索和阅读都正常"]
+            elif ok:
+                lines = ["✓ 校验结论：可用"]
             else:
                 reason = data.get("failureReason") or ""
                 group = data.get("failureGroupZh") or ""
@@ -557,13 +566,11 @@ class DebugSession:
         controller: DebugController | None = None,
         max_events: int = 20000,
         raw: RawStore | None = None,
-        app_version: str = DEFAULT_APP_VERSION,
     ) -> None:
         self.on_event = on_event
         self.controller = controller
         self.max_events = max_events
         self.raw = raw if raw is not None else RawStore()
-        self.app_version = app_version
         self.events: list[dict[str, Any]] = []
         self.variables: dict[str, str] = {}
         self.key: DebugKey | None = None
@@ -677,7 +684,7 @@ class DebugSession:
 
 @dataclass
 class DebugResult:
-    status: str  # pass | fail | needsInteraction | timeout | cancelled | error
+    status: str  # pass | readable | fail | needsInteraction | timeout | cancelled | error
     ok: bool
     state: int
     message: str
@@ -746,6 +753,8 @@ def _run_stage(stage: str, seconds: int, url: str, candidates: list[dict[str, An
     vsp.begin_source_validation_deadline(max(0, seconds))
     try:
         _key, record, detail = handler()
+        if record is None:
+            vsp.mark_cut_by_deadline(detail, stage)
         return record, detail
     except vsp.SourceValidationDeadlineExceeded:
         return None, vsp.pipeline_timeout_detail(url, candidates, stage, seconds)
@@ -755,7 +764,7 @@ def _run_stage(stage: str, seconds: int, url: str, candidates: list[dict[str, An
         vsp.clear_source_validation_deadline()
 
 
-def _validate_one_core(src: dict[str, Any], *, app_version: str, quick_timeout: int, source_timeout: int,
+def _validate_one_core(src: dict[str, Any], *, quick_timeout: int, source_timeout: int,
                        rounds: int, emit_verdict: bool, controller: DebugController | None = None) -> dict[str, Any]:
     url = vsp.normalize_book_source_url(str(src.get("bookSourceUrl") or ""))
     candidates = [src]
@@ -763,35 +772,44 @@ def _validate_one_core(src: dict[str, Any], *, app_version: str, quick_timeout: 
     passed = False
     record: dict[str, Any] | None = None
     pass_count = 0
-    with app_profiles.app_profile_scope(app_version):
+    _raise_if_cancelled(controller)
+    vsp.reset_thread_session(src)
+    # R334: the quick scan only shows an early result, and the limit is the App's; a source on its own gets no recheck.
+    if source_timeout < 0:
+        source_timeout = app_profiles.app_source_timeout_seconds(1)
+    limit = app_profiles.group_timeout_seconds(source_timeout, candidates)
+    started = time.monotonic()
+    seed, detail = _run_stage("quick-scan", quick_timeout, url, candidates, lambda: vsp.quick_scan_group(url, candidates))
+    _raise_if_cancelled(controller)
+    if seed is None and vsp.quick_scan_is_final(detail):
+        record = None  # the first entry failed for certain: asking the site again would not change that
+    else:
+        if seed is None:
+            vsp.reset_thread_session(src)
+        record, detail = _run_stage(
+            "full-validation", max(1, int(limit - (time.monotonic() - started))) if seed is not None and limit > 0 else limit,
+            url, candidates, lambda: vsp.validate_group(url, candidates, quick_seed=seed),
+        )
+    passed = record is not None
+    pass_count = 1 if passed else 0
+    round_num = 2
+    while passed and round_num <= rounds:
         _raise_if_cancelled(controller)
+        # Stability rounds do a fresh search and do not use the quick seed (same as _run_staged_stages).
         vsp.reset_thread_session(src)
-        seed, detail = _run_stage("quick-scan", quick_timeout, url, candidates, lambda: vsp.quick_scan_group(url, candidates))
-        _raise_if_cancelled(controller)
-        if seed is not None:
-            record, detail = _run_stage(
-                "full-validation", source_timeout, url, candidates,
-                lambda: vsp.validate_group(url, candidates, quick_seed=seed),
-            )
-            passed = record is not None
-            pass_count = 1 if passed else 0
-            round_num = 2
-            while passed and round_num <= rounds:
-                _raise_if_cancelled(controller)
-                # Stability rounds do a fresh search and do not use the quick seed (same as _run_staged_stages).
-                vsp.reset_thread_session(src)
-                round_record, detail = _run_stage(
-                    f"stability-{round_num}", source_timeout, url, candidates, lambda: vsp.validate_group(url, candidates),
-                )
-                if round_record is None:
-                    passed = False
-                    break
-                record = round_record
-                pass_count += 1
-                round_num += 1
-        detail["stabilityPassCount"] = pass_count
-        verdict = "pass" if passed else app_profiles.app_verdict(detail, False, app_version, src)
-        reason = "" if passed else str(detail.get("failureReason") or "")
+        round_record, detail = _run_stage(
+            f"stability-{round_num}", limit, url, candidates, lambda: vsp.validate_group(url, candidates),
+        )
+        if round_record is None:
+            passed = False
+            break
+        record = round_record
+        pass_count += 1
+        round_num += 1
+    detail["stabilityPassCount"] = pass_count
+    verdict = app_profiles.app_verdict(detail, passed)
+    usable, passed = passed, verdict == "pass"  # R339: "readable" is neither a pass nor a failure
+    reason = "" if passed else str(detail.get("failureReason") or "")
     out_record = None
     if record is not None:
         out_record = {k: v for k, v in record.items() if k != "__readoriValidation"}
@@ -804,24 +822,23 @@ def _validate_one_core(src: dict[str, Any], *, app_version: str, quick_timeout: 
         "stages": dict(detail.get("stages") or {}),
         "responseTimeMs": int(detail.get("responseTimeMs") or 0),
         "stabilityPassCount": pass_count,
-        "appVersion": app_version,
         "detail": detail,
         "record": out_record,
     }
     if emit_verdict and debug_trace.active():
         debug_trace.set_stage("")
         debug_trace.emit(
-            "verdict", state=1000 if passed else -1,
-            value=("校验通过" if passed else f"{result['verdictZh']}：{reason}"),
-            data={"scope": "validation", "verdict": verdict, "verdictZh": result["verdictZh"], "version": app_version,
+            "verdict", state=1000 if usable else -1,
+            value=("校验通过" if passed else _readable_text(result["failureGroupZh"]) if usable else f"{result['verdictZh']}：{reason}"),
+            data={"scope": "validation", "verdict": verdict, "verdictZh": result["verdictZh"],
                   "failureReason": reason, "failureGroupZh": result["failureGroupZh"], "stages": result["stages"],
                   "responseTimeMs": result["responseTimeMs"], "ok": passed},
         )
     return result
 
 
-def validate_one(src: dict[str, Any], *, app_version: str = DEFAULT_APP_VERSION, quick_timeout: int = 8,
-                 source_timeout: int = 60, rounds: int = 1, trace: DebugSession | None = None,
+def validate_one(src: dict[str, Any], *, quick_timeout: int = 8,
+                 source_timeout: int = -1, rounds: int = 1, trace: DebugSession | None = None,
                  controller: DebugController | None = None) -> dict[str, Any]:
     """The batch pipeline for exactly one source: quick scan -> full chain (seeded) -> optional stability rounds.
 
@@ -833,18 +850,29 @@ def validate_one(src: dict[str, Any], *, app_version: str = DEFAULT_APP_VERSION,
     ctl = controller if controller is not None else (trace.controller if trace is not None else None)
     if trace is None:
         if ctl is None:
-            return _validate_one_core(src, app_version=app_version, quick_timeout=quick_timeout,
+            return _validate_one_core(src, quick_timeout=quick_timeout,
                                       source_timeout=source_timeout, rounds=rounds, emit_verdict=False)
         with debug_trace.tracing(_cancel_sink(ctl)):
-            return _validate_one_core(src, app_version=app_version, quick_timeout=quick_timeout,
+            return _validate_one_core(src, quick_timeout=quick_timeout,
                                       source_timeout=source_timeout, rounds=rounds, emit_verdict=False, controller=ctl)
-    trace.app_version = app_version
     sink = _cancel_sink(controller, trace.sink) if controller is not None else trace.sink
     with debug_trace.tracing(sink):
         if not any(e.get("kind") == "info" and (e.get("data") or {}).get("code") == "header" for e in trace.events):
-            _emit_header(trace, src, app_version, trace.key or DebugKey("auto", ""))
-        return _validate_one_core(src, app_version=app_version, quick_timeout=quick_timeout,
+            _emit_header(trace, src, trace.key or DebugKey("auto", ""))
+        return _validate_one_core(src, quick_timeout=quick_timeout,
                                   source_timeout=source_timeout, rounds=rounds, emit_verdict=True, controller=ctl)
+
+
+def retry_discovery(record: dict[str, Any], detail: dict[str, Any], *, source_timeout: int,
+                    controller: DebugController | None = None) -> dict[str, Any] | None:
+    """R339: try only the discovery of a source that can be read again (``vsp.recheck_discovery``), within ``source_timeout``."""
+    _raise_if_cancelled(controller)
+    vsp.begin_source_validation_deadline(max(0, source_timeout))
+    try:
+        with debug_trace.tracing(_cancel_sink(controller)) if controller is not None else contextlib.nullcontext():
+            return vsp.recheck_discovery(record, detail)
+    finally:
+        vsp.clear_source_validation_deadline()
 
 
 _COMPARE_ROWS = (("quick-scan", "快速扫描"), ("search", "搜索"), ("detail", "详情"), ("toc", "目录"),
@@ -861,7 +889,7 @@ def _stage_flags(result: dict[str, Any]) -> dict[str, bool]:
         "detail": bool(stages.get("detail")),
         "toc": bool(stages.get("toc")),
         "content": bool(stages.get("content")),
-        "verdict": bool(result.get("passed")),
+        "verdict": bool(result.get("passed")) or result.get("verdict") == "readable",
     }
 
 
@@ -904,10 +932,10 @@ class _Stop(Exception):
         self.status, self.ok, self.message = status, ok, message
 
 
-def _emit_header(session: DebugSession, src: dict[str, Any], version: str, key: DebugKey) -> None:
+def _emit_header(session: DebugSession, src: dict[str, Any], key: DebugKey) -> None:
     session.source_name = str(src.get("bookSourceName") or "")
     debug_trace.set_stage("")
-    debug_trace.emit("info", value=render_header(src, version, key), data={"code": "header"}, code="header")
+    debug_trace.emit("info", value=render_header(src, key), data={"code": "header"}, code="header")
 
 
 def _items_of(session: DebugSession, stages: tuple[str, ...]) -> list[dict[str, str]]:
@@ -943,7 +971,6 @@ class _Ctx:
     http: Any
     session: DebugSession
     key: DebugKey
-    version: str
     step: bool
     pick_book: int
     pick_chapter: int
@@ -974,7 +1001,7 @@ def _extra_fields(ctx: _Ctx, stage: str, specs: list[tuple[str, int]]) -> None:
             continue
         result = rule_tester.evaluate_field(
             ctx.view, path, body=entry.body, base_url=base_url, item_index=item_index,
-            variables=dict(ctx.runtime.variables or {}), app_version=ctx.version,
+            variables=dict(ctx.runtime.variables or {}),
         )
         debug_trace.set_stage(stage)
         debug_trace.emit("field", field=path.rsplit(".", 1)[1], rule=rule, value=result.value or (result.error if not result.ok else ""),
@@ -1091,12 +1118,16 @@ def _stage_content(ctx: _Ctx, chapter_url: str, chapter_title: str, book_name: s
         raise _Stop("needsInteraction", False, "︽正文依赖浏览器渲染（startBrowser），批量验证判为需要登录/验证")
     if not ok and (runtime.variables or {}).get("__contentRuleEmpty") == "1":
         raise _Stop("fail", False, "︽正文失败：ruleContent.content 为空，App 会把章节链接当正文")
+    if runtime.content_refusal:
+        raise _Stop("fail", False, f"︽正文失败：{app_profiles.REFUSED_VOLUME_NOTES[runtime.content_refusal]}")
     if not ok:
         gated = (vsp.is_webview_or_paid_content_source(ctx.view, chapter_url)
                  or vsp.is_likely_browser_challenge_preview(preview) or vsp.is_likely_access_gated_content_preview(preview))
         if gated:
             raise _Stop("needsInteraction", False, "︽正文是验证 / 付费 / 升级提示，批量验证判为需要登录/验证")
         raise _Stop("fail", False, "︽正文解析失败：没有取到可读正文")
+    if not preview and runtime.chapter_is_volume:
+        raise _Stop("pass", True, f"正文调试完成（{app_profiles.EMPTY_VOLUME_NOTE}）")
     raise _Stop("pass", True, f"正文调试完成（{len(preview or '')} 字，{pages} 页）")
 
 
@@ -1153,7 +1184,6 @@ def debug_source(
     on_event: Callable[[dict], None] | None,
     *,
     step: bool = False,
-    app_version: str = DEFAULT_APP_VERSION,
     timeout: int = 60,
     controller: DebugController | None = None,
     pick_book: int = 0,
@@ -1168,13 +1198,12 @@ def debug_source(
     result is ``cancelled``).  ``step=True`` needs a ``controller`` (otherwise the default picks are used).
     """
     if session is None:
-        session = DebugSession(on_event=on_event, controller=controller, app_version=app_version)
+        session = DebugSession(on_event=on_event, controller=controller)
     else:
         if on_event is not None:
             session.on_event = on_event
         if controller is not None:
             session.controller = controller
-    session.app_version = app_version
     started = time.perf_counter()
     base_url = ""
     try:
@@ -1205,63 +1234,59 @@ def debug_source(
         result.elapsed_ms = int((time.perf_counter() - started) * 1000)
         return result
 
-    with app_profiles.app_profile_scope(app_version):
-        try:
-            with debug_trace.tracing(session.sink):
+    try:
+        with debug_trace.tracing(session.sink):
+            try:
+                _emit_header(session, src, parsed)
+                if parse_error:
+                    return finish("error", False, parse_error)
+                view, decode_error = app_profiles.app_decode_view(src)
+                if decode_error:
+                    return finish("fail", False, f"App 导入会拒绝这条书源：{decode_error}")
+                if parsed.kind == "auto":
+                    outcome = _validate_one_core(src, quick_timeout=min(8, max(1, timeout)),
+                                                 source_timeout=timeout, rounds=1, emit_verdict=True,
+                                                 controller=session.controller)
+                    session.closing = True
+                    result.verdict = outcome
+                    result.ok = bool(outcome["passed"])
+                    result.state = 1000 if result.ok or outcome["verdict"] == "readable" else -1
+                    result.status = {"pass": "pass", "readable": "readable", "needsInteraction": "needsInteraction",
+                                     "needsAppCheck": "needsAppCheck",
+                                     "timeout": "timeout"}.get(outcome["verdict"], "fail")
+                    result.message = (_readable_text(outcome["failureGroupZh"]) if outcome["verdict"] == "readable"
+                                      else outcome["failureReason"] or "校验通过")
+                    result.elapsed_ms = int((time.perf_counter() - started) * 1000)
+                    return result
+                effective = vsp.effective_base_url(str(view.get("bookSourceUrl") or ""))
+                if not vsp.has_valid_base_url(effective) and not vsp.source_has_absolute_entry_point(view):
+                    return finish("fail", False, "书源地址无效，且没有绝对地址的搜索 / 发现入口")
+                runtime = vsp.make_runtime(view)
+                http = vsp.reset_thread_session(view)
+                ctx = _Ctx(view=view, original=src, runtime=runtime, http=http, session=session, key=parsed,
+                           step=step, pick_book=pick_book, pick_chapter=pick_chapter,
+                           chain=chain, result=result)
+                vsp.begin_source_validation_deadline(max(0, timeout))
                 try:
-                    _emit_header(session, src, app_version, parsed)
-                    if parse_error:
-                        return finish("error", False, parse_error)
-                    view, decode_error = app_profiles.app_decode_view(src)
-                    if decode_error:
-                        return finish("fail", False, f"App 导入会拒绝这条书源：{decode_error}")
-                    if parsed.kind == "auto":
-                        outcome = _validate_one_core(src, app_version=app_version, quick_timeout=min(8, max(1, timeout)),
-                                                     source_timeout=timeout, rounds=1, emit_verdict=True,
-                                                     controller=session.controller)
-                        session.closing = True
-                        result.verdict = outcome
-                        result.ok = bool(outcome["passed"])
-                        result.state = 1000 if result.ok else -1
-                        result.status = {"pass": "pass", "needsInteraction": "needsInteraction",
-                                         "timeout": "timeout"}.get(outcome["verdict"], "fail")
-                        result.message = outcome["failureReason"] or "校验通过"
-                        result.elapsed_ms = int((time.perf_counter() - started) * 1000)
-                        return result
-                    if not view.get("enabled", True):
-                        debug_trace.emit("warn", value="书源已被禁用：批量验证会直接判为失效（调试仍会继续）", data={"code": "disabled"})
-                    if vsp.source_requires_interactive_verification(view):
-                        debug_trace.emit("warn", value="书源含 getVerificationCode / startBrowserAwait / openUrl：批量验证会判为需要交互",
-                                         data={"code": "interactive"})
-                    effective = vsp.effective_base_url(str(view.get("bookSourceUrl") or ""))
-                    if not vsp.has_valid_base_url(effective) and not vsp.source_has_absolute_entry_point(view):
-                        return finish("fail", False, "书源地址无效，且没有绝对地址的搜索 / 发现入口")
-                    runtime = vsp.make_runtime(view)
-                    http = vsp.reset_thread_session(view)
-                    ctx = _Ctx(view=view, original=src, runtime=runtime, http=http, session=session, key=parsed,
-                               version=app_version, step=step, pick_book=pick_book, pick_chapter=pick_chapter,
-                               chain=chain, result=result)
-                    vsp.begin_source_validation_deadline(max(0, timeout))
-                    try:
-                        _run_chain(ctx)
-                        raise _Stop("pass", True, "调试结束")
-                    except _Stop as stop:
-                        _blocked_interactions(runtime)
-                        return finish(stop.status, stop.ok, stop.message)
-                    finally:
-                        vsp.clear_source_validation_deadline()
-                except vsp.SourceValidationDeadlineExceeded:
-                    return finish("timeout", False, f"✗ 校验超时（{timeout} 秒）")
-                except vsp.RuleScriptError as exc:
-                    return finish("fail", False, f"✗ js失效：{exc}")
-                except DebugCancelled:
-                    return finish("cancelled", False, "■ 已停止")
-                except Exception as exc:  # noqa: BLE001 - report, never crash the caller
-                    log.debug("debug_source failed", exc_info=True)
-                    return finish("error", False, f"✗ {type(exc).__name__}: {exc}")
-        finally:
-            vsp.clear_source_validation_deadline()
-            session.closing = True
+                    _run_chain(ctx)
+                    raise _Stop("pass", True, "调试结束")
+                except _Stop as stop:
+                    _blocked_interactions(runtime)
+                    return finish(stop.status, stop.ok, stop.message)
+                finally:
+                    vsp.clear_source_validation_deadline()
+            except vsp.SourceValidationDeadlineExceeded:
+                return finish("timeout", False, f"✗ 校验超时（{timeout} 秒）")
+            except vsp.RuleScriptError as exc:
+                return finish("fail", False, f"✗ js失效：{exc}")
+            except DebugCancelled:
+                return finish("cancelled", False, "■ 已停止")
+            except Exception as exc:  # noqa: BLE001 - report, never crash the caller
+                log.debug("debug_source failed", exc_info=True)
+                return finish("error", False, f"✗ {type(exc).__name__}: {exc}")
+    finally:
+        vsp.clear_source_validation_deadline()
+        session.closing = True
     return result  # pragma: no cover - every branch above returns
 
 

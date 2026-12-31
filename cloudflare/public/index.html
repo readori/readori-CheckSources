@@ -19,13 +19,18 @@
     .grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 10px; }
     .metric { padding: 12px; border-radius: 12px; background: color-mix(in srgb, CanvasText 7%, Canvas); }
     progress { width:100%; height: 16px; } pre { white-space: pre-wrap; max-height: 260px; overflow:auto; font-size:12px; }
+    .with-info { display: flex; align-items: center; gap: 6px; } .with-info > h1, .with-info > h2, .with-info > label, .with-info > p { margin: 0; }
+    button.info { display: inline-grid; place-items: center; flex: none; width: 22px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: 50%; background: none; color: color-mix(in srgb, CanvasText 70%, transparent); }
+    button.info svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    button.info:hover, button.info[aria-expanded=true] { color: #2e78a5; background: color-mix(in srgb, CanvasText 7%, Canvas); }
     .ok { color:#16834b; } .error { color:#c52b35; }
   </style>
 </head>
 <body>
-  <h1>Readori 书源验证控制台</h1>
-  <p>Cloudflare 提供控制台页面，实际验证、任务状态和结果全部由 AMD Micro 服务器完成。提交、取消、查看和下载任务都需要访问令牌（由管理员发放）。</p>
-  <p><a href="debug.html">书源调试工作台 →</a>（编辑书源、逐步调试、规则测试、修复建议、前后对比，同样需要访问令牌）</p>
+  <div class="with-info"><h1>Readori 书源验证控制台</h1><button type="button" class="info" aria-label="说明：这个页面" title="说明" aria-expanded="false" aria-controls="aboutPage"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+  <p id="aboutPage" hidden>页面由 Cloudflare 提供，验证在 AMD Micro 服务器上进行。提交、取消、查看和下载任务都需要访问令牌（由管理员发放）。</p>
+  <div class="with-info"><p><a href="debug.html">书源调试工作台 →</a></p><button type="button" class="info" aria-label="说明：书源调试工作台" title="说明" aria-expanded="false" aria-controls="aboutDebug"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+  <p id="aboutDebug" hidden>编辑书源、逐步调试、规则测试、修复建议、前后对比，同样需要访问令牌。</p>
   <section>
     <label for="accessToken">访问令牌</label>
     <input id="accessToken" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴管理员提供的访问令牌">
@@ -36,14 +41,10 @@
     <p id="tokenState"></p>
   </section>
   <section>
-    <label for="sourceFile">书源 JSON</label>
+    <div class="with-info"><label for="sourceFile">书源 JSON</label><button type="button" class="info" aria-label="说明：判定标准" title="说明" aria-expanded="false" aria-controls="aboutRules"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+    <p id="aboutRules" hidden>按最新版 App 判定，和 App 里「校验书源」用同样的标准。</p>
     <input id="sourceFile" type="file" accept="application/json,.json">
-    <label for="appVersion">App 版本</label>
-    <select id="appVersion">
-      <option value="1.1.1" selected>1.1.1（当前公开版，默认）</option>
-      <option value="1.1.2">1.1.2（下一版）</option>
-    </select>
-    <p>按所选 App 版本判定书源能否使用；想对比两版请分别提交两个任务。</p>
+    <p>书源会发到服务器验证，书源和结果会保存在服务器的任务记录里。</p>
     <div><button id="start" class="primary">开始验证</button></div>
     <p id="message"></p>
   </section>
@@ -62,6 +63,14 @@
   </section>
   <script>
     const $ = (id) => document.getElementById(id);
+    // ⓘ: an explanation stays hidden until its button is pressed (mouse, Enter or Space); pressing again hides it.
+    document.addEventListener("click", (event) => {
+      const button = event.target.closest("button.info");
+      if (!button) return;
+      const text = document.getElementById(button.getAttribute("aria-controls"));
+      text.hidden = !text.hidden;
+      button.setAttribute("aria-expanded", String(!text.hidden));
+    });
     let currentJob = ""; let timer = 0; let lastEvent = 0;
     // Access token: kept in this browser only (localStorage) and sent as a Bearer header on every API call.
     const TOKEN_KEY = "readori-validator-access-token";
@@ -104,7 +113,7 @@
       try {
         const payload=JSON.parse(await file.text());
         const base=Array.isArray(payload)?{sources:payload,inputName:file.name}:{...payload,inputName:payload.inputName||file.name};
-        const body={...base,config:{...(base.config||{}),app_version:$("appVersion").value}};
+        const body={...base,config:base.config||{}};
         const created=await request("/api/jobs",{method:"POST",body:JSON.stringify(body)});
         currentJob=created.job.id; lastEvent=0; $("jobSection").hidden=false; $("jobId").textContent=currentJob; message("任务已排队"); poll();
       } catch(error) { message(error.message,true); }

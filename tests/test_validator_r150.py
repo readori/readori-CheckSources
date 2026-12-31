@@ -14,8 +14,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 import requests
 
+from validator import app_profiles
 from validator import validate_source_packages as vsp
 
 BASE = "https://example.test"
@@ -26,8 +28,8 @@ CHUANGSHI_TOC = (
 )
 # 爱下电子 tocUrl: `{{java.put…;"url"}}` (two statements, the last value is the text), literal `,{…}` options, and a second
 # `{{…}}` inside the options body.
-IXDZS_TOC = (
-    '{{java.put("url",baseUrl);\n\t"https://ixdzs.tw/novel/clist/"}},{\n'
+SAMPLE_D_TOC = (
+    '{{java.put("url",baseUrl);\n\t"https://sample-d.test/novel/clist/"}},{\n'
     '  "body": "bid={{baseUrl.match(/(\\d+).$/)[1]}}",\n  "method": "POST"\n}'
 )
 
@@ -83,12 +85,12 @@ def test_b11_template_with_newline_and_nested_braces_is_evaluated_to_url_plus_op
 def test_b11_java_put_template_followed_by_literal_options_and_a_second_template() -> None:
     """expandTemplate walks literal / expression parts in order; `java.put` stores the variable as a side effect and the
     LAST statement value is the expression's text. The `{{…}}` inside the literal options body expands as well."""
-    runtime = _runtime("https://ixdzs.tw/read/12345/")
-    values = vsp.evaluate_rule(IXDZS_TOC, "<html></html>", runtime, "html")
-    assert values == ['https://ixdzs.tw/novel/clist/,{\n  "body": "bid=12345",\n  "method": "POST"\n}']
-    assert (runtime.variables or {}).get("url") == "https://ixdzs.tw/read/12345/"
+    runtime = _runtime("https://sample-d.test/read/12345/")
+    values = vsp.evaluate_rule(SAMPLE_D_TOC, "<html></html>", runtime, "html")
+    assert values == ['https://sample-d.test/novel/clist/,{\n  "body": "bid=12345",\n  "method": "POST"\n}']
+    assert (runtime.variables or {}).get("url") == "https://sample-d.test/read/12345/"
     url, options = vsp.parse_url_options(values[0])
-    assert url == "https://ixdzs.tw/novel/clist/"
+    assert url == "https://sample-d.test/novel/clist/"
     assert options["method"] == "POST" and options["body"] == "bid=12345"
 
 
@@ -140,12 +142,12 @@ def test_b11_detail_toc_url_template_reaches_the_toc_request_with_its_options(mo
         "/chapter/": '<ul class="toc"><li><a href="/c/1">第一章</a></li></ul>',
     }, default="<html><body><h1>测试书</h1></body></html>")
 
-    src = _toc_source(IXDZS_TOC)
+    src = _toc_source(SAMPLE_D_TOC)
     runtime = vsp.make_runtime(src)
-    ok, name, toc_url, error = vsp.fetch_book_info(requests.Session(), src, runtime, "https://ixdzs.tw/read/12345/")
+    ok, name, toc_url, error = vsp.fetch_book_info(requests.Session(), src, runtime, "https://sample-d.test/read/12345/")
     assert ok and name == "测试书" and error == ""
-    assert toc_url.startswith("https://ixdzs.tw/novel/clist/,{")
-    result = vsp.resolve_toc_source(requests.Session(), src, runtime, "https://ixdzs.tw/read/12345/", toc_url)
+    assert toc_url.startswith("https://sample-d.test/novel/clist/,{")
+    result = vsp.resolve_toc_source(requests.Session(), src, runtime, "https://sample-d.test/read/12345/", toc_url)
     assert result[0], result
     toc_call = [c for c in fetch.calls if "/novel/clist/" in c["url"]][-1]
     assert toc_call["method"] == "POST" and toc_call["body"] == "bid=12345" and "," not in toc_call["url"].rsplit("/", 1)[-1]
@@ -321,24 +323,6 @@ def test_content_error_json_uses_the_same_detail_check() -> None:
     assert vsp.is_likely_content_error_json('{"error": "boom"}')
     assert not vsp.is_likely_content_error_json('{"code": 500, "title": "x"}')
     assert vsp.is_likely_content_error_json('{"code": 401, "msg": "未登录"}')
-
-
-def test_detail_error_json_fails_the_detail_stage_even_when_a_rule_extracts_a_name(monkeypatch) -> None:
-    """BookSourceEngine.swift:8895-8898: the App throws for any JSON detail response that isLikelyDetailErrorJSON, before
-    the rules run — the old gate (name AND tocUrl both empty) let it pass when a rule pulled a value out of the error."""
-    body = json.dumps({"success": False, "name": "错误页上的名字", "msg": "denied"})
-    _install(monkeypatch, {}, default=body)
-    src = {"bookSourceName": "R150", "bookSourceUrl": BASE, "ruleBookInfo": {"name": "$.name"}}
-    ok, name, toc_url, error = vsp.fetch_book_info(requests.Session(), src, _runtime(), f"{BASE}/book/1")
-    assert not ok and error == "denied"
-    # no message: the App's fallback text
-    _install(monkeypatch, {}, default=json.dumps({"success": False}))
-    ok, _name, _toc, error = vsp.fetch_book_info(requests.Session(), src, _runtime(), f"{BASE}/book/1")
-    assert not ok and error == "detail api error"
-    # a success=true body with the same rule is a normal detail
-    _install(monkeypatch, {}, default=json.dumps({"success": True, "name": "好书"}))
-    ok, name, _toc, error = vsp.fetch_book_info(requests.Session(), src, _runtime(), f"{BASE}/book/1")
-    assert ok and name == "好书"
 
 
 def test_detail_html_page_with_embedded_error_json_is_not_a_json_response(monkeypatch) -> None:

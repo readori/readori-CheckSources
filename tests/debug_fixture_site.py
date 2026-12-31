@@ -275,7 +275,7 @@ def sources(base: str, base_alt: str | None = None) -> dict[str, dict[str, Any]]
     ``search_broken`` bookList matches nothing; ``toc_broken`` chapterList matches nothing; ``content_broken``
     content matches nothing; ``moved`` search goes through ``/old/`` (301 to another host); ``gbk_missing_charset`` /
     ``gbk_ok`` GBK search without / with ``charset``; ``ua_missing`` a (lower-case keyed) UA the ``/ua`` mirror refuses - no header edit can fix it; ``referer_missing`` detail / toc /
-    content pages answer 403 unless the request carries a Referer; ``cloudflare``
+    content pages answer 403 unless the request carries a Referer, and the source blanks the App's default one; ``cloudflare``
     search answers with a Cloudflare challenge; ``lazy_cover`` covers use ``src=loading.gif``; ``api`` JSON search; ``slow`` every request answers 0.7 s late;
     ``no_next_toc`` the TOC has a pager the source does not follow; ``disabled`` a disabled source.
     """
@@ -300,7 +300,7 @@ def sources(base: str, base_alt: str | None = None) -> dict[str, dict[str, Any]]
         ruleSearch={**s["ruleSearch"]},
     ))
     variant("slow", lambda s: s.update(searchUrl="/slow/search?kw={{key}}"))
-    variant("referer_missing", lambda s: (s.update(searchUrl="/ref/search?kw={{key}}"), s.pop("header", None)))
+    variant("referer_missing", lambda s: (s.update(searchUrl="/ref/search?kw={{key}}", header='{"Referer": ""}'), None))
     variant("cloudflare", lambda s: s.update(searchUrl="/cf?kw={{key}}"))
     variant("lazy_cover", lambda s: s.update(searchUrl="/lazy/search?kw={{key}}"))
     variant("api", lambda s: s.update(

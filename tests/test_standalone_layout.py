@@ -1,4 +1,9 @@
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +51,25 @@ def test_build_script_embeds_icon_for_both_executables() -> None:
     assert "--icon" in text
     assert "readori-icon.ico" in text
     assert "readori-icon.png" in text
-    assert text.count("--add-data") == 2
+    assert '$guiAssets = @("--add-data", "$iconPng;assets", "--add-data", "$iconIco;assets")' in text
+
+
+def test_build_script_ships_the_page_without_the_development_fake() -> None:
+    text = (ROOT / "build_windows.ps1").read_text(encoding="utf-8")
+    assert 'Get-ChildItem -LiteralPath (Join-Path $root "ui") -File' in text  # files only, so never ui/dev
+    assert "-Recurse" not in text and '"$($_.FullName);ui"' in text
+    for module in ("app_window", "ui_bridge", "rpc_client", "tk_hint", "verify_window"):
+        assert f'"--hidden-import", "{module}"' in text
+
+
+def test_build_script_spells_out_what_is_imported_by_name_for_both_executables() -> None:
+    lines = (ROOT / "build_windows.ps1").read_text(encoding="utf-8").splitlines()
+    build = [line for line in lines if "-m PyInstaller @common" in line]
+    assert "@cliHidden" in build[0] and "@makerHidden" in build[1]
+    for name in ("repair_extra", "source_maker", "source_maker_cli"):
+        for variable in ("$cliHidden +=", "$makerHidden +="):
+            assert any(variable in line and f'"validator.{name}"' in line for line in lines), (variable, name)
+    assert any('$makerHidden -notcontains "workbench_maker_page"' in line for line in lines)
 
 
 def test_gui_windows_set_the_readori_icon() -> None:
@@ -63,3 +86,66 @@ def test_console_pages_link_the_favicon() -> None:
     for name in ("index.html", "debug.html"):
         html = (ROOT / "cloudflare" / "public" / name).read_text(encoding="utf-8")
         assert 'rel="icon" type="image/png" href="/favicon.png"' in html
+
+
+def test_launcher_retries_the_optional_window_after_a_day_or_a_new_list(tmp_path: Path) -> None:
+    powershell = shutil.which("powershell")
+    if not powershell:
+        pytest.skip("no Windows PowerShell")
+    script = (ROOT / "run_gui.ps1").read_text(encoding="utf-8")
+    assert "-WindowStyle Normal" in script  # the first install is visible although the launcher runs hidden
+    functions = script[script.index("function Get-RequirementsStamp"):script.index("# Installs when due")]
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("pywebview==1\n", encoding="utf-8")
+    probe = tmp_path / "probe.ps1"
+    probe.write_text(functions + f'''
+$marker = "{tmp_path / "flag"}"; $list = "{requirements}"; $now = Get-Date
+Test-WindowInstallDue $marker $list $now
+@($now.ToUniversalTime().ToString("o"), (Get-RequirementsStamp $list)) | Set-Content -LiteralPath $marker
+Test-WindowInstallDue $marker $list $now.AddHours(23)
+Test-WindowInstallDue $marker $list $now.AddHours(25)
+Add-Content -LiteralPath $list -Value "bottle==1"
+Test-WindowInstallDue $marker $list $now
+Set-Content -LiteralPath $marker -Value ""
+Test-WindowInstallDue $marker $list $now
+''', encoding="utf-8-sig")
+    done = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                          capture_output=True, text=True, timeout=60)
+    assert done.stdout.split() == ["True", "False", "True", "True", "True"], done.stdout + done.stderr
+
+
+def test_launcher_checks_the_window_module_again_after_installing(tmp_path: Path) -> None:
+    powershell = shutil.which("powershell")
+    if not powershell:
+        pytest.skip("no Windows PowerShell")
+    script = (ROOT / "run_gui.ps1").read_text(encoding="utf-8")
+    pieces = "".join(script[script.index(start):script.index(end)] for start, end in (
+        ("function Test-Import", "$depsReady ="),
+        ("function Get-RequirementsStamp", "$outputDir = Join-Path")))
+    (tmp_path / "requirements.txt").write_text("pywebview==1\n", encoding="utf-8")
+    # a stand-in python: always warns on stderr; its exit code is read from a file
+    (tmp_path / "python.cmd").write_text(
+        f'@echo off\r\necho DeprecationWarning 1>&2\r\nset /p CODE=<"{tmp_path / "code"}"\r\nexit /b %CODE%\r\n',
+        encoding="mbcs" if sys.platform == "win32" else "utf-8")
+    probe = tmp_path / "probe.ps1"
+    probe.write_text(f'''$ErrorActionPreference = "Stop"
+$venvPython = "{tmp_path / "python.cmd"}"
+$script:installs = 0
+function Install-WithProgress($a, $b) {{ $script:installs++; return 0 }}
+{pieces}
+$marker = "{tmp_path / "out" / "flag"}"; $list = "{tmp_path / "requirements.txt"}"
+Set-Content -LiteralPath "{tmp_path / "code"}" -Value "0"
+Test-Import "webview"
+Install-WindowIfDue $marker $list "log"
+"$script:installs $(Test-Path -LiteralPath $marker)"
+Set-Content -LiteralPath "{tmp_path / "code"}" -Value "1"
+Install-WindowIfDue $marker $list "log"
+"$script:installs $(Test-Path -LiteralPath $marker)"
+Install-WindowIfDue $marker $list "log"
+"$script:installs"
+''', encoding="utf-8-sig")
+    done = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                          capture_output=True, text=True, timeout=60)
+    answers = [word for line in done.stdout.splitlines() if not line.startswith("The new window") for word in line.split()]
+    assert answers == ["True", "0", "False", "1", "True", "1"], done.stdout + done.stderr
+

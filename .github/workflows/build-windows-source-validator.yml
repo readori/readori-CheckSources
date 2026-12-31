@@ -139,6 +139,7 @@ jobs:
           Copy-Item (Join-Path $releaseRoot "dist\ReadoriSourceValidator.exe") $staging -Force
           Copy-Item (Join-Path $releaseRoot "dist\ReadoriSourceValidatorCLI.exe") $staging -Force
           Copy-Item (Join-Path $env:GITHUB_WORKSPACE "$env:VALIDATOR_ROOT\README.md") $staging -Force
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "$env:VALIDATOR_ROOT\LICENSE") $staging -Force
           Copy-Item (Join-Path $env:GITHUB_WORKSPACE "$env:VALIDATOR_ROOT\requirements-validate-sources.txt") $staging -Force
           $hashes = Get-ChildItem -LiteralPath $staging -File | ForEach-Object {
             "$(Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName | Select-Object -ExpandProperty Hash)  $($_.Name)"

@@ -18,13 +18,17 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 try:  # package import (CLI / PyInstaller) or top-level import (scripts / tests)
-    from . import app_profiles, debug_trace  # type: ignore[attr-defined]
+    from . import app_profiles, debug_trace, icu_regex  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - exercised only outside the package
     import app_profiles  # type: ignore[no-redef]
     import debug_trace  # type: ignore[no-redef]
+    import icu_regex  # type: ignore[no-redef]
 
 MAX_VALUES = 50
 MAX_VALUE_CHARS = 2000
+SCRIPT_TOO_LONG = "脚本算得太久，已经中断；多半有不会停的循环"
+SCRIPT_TOO_BIG = "脚本用的内存太多，已经中断"
+UNJUDGED = icu_regex.UNJUDGED
 
 # path -> (kind, list_field).  kind: list | string | url | urlList | content | replace | webjs
 FIELD_KIND: dict[str, tuple[str, str | None]] = {}
@@ -122,7 +126,6 @@ def test_rule(
     base_url: str,
     rule: str | None = None,
     item_index: int = 0,
-    app_version: str | None = None,
     variables: dict[str, Any] | None = None,
     offline: bool = True,
 ) -> RuleTestResult:
@@ -135,14 +138,19 @@ def test_rule(
         if event.get("kind") == "blocked":
             blocked.append(str(event.get("url") or ""))
 
+    marks = _vsp()._thread_local
+    before, marks.unjudged_regex = getattr(marks, "unjudged_regex", 0), 0  # a debug run asks for single fields in between
     try:
-        version = app_version or app_profiles.current_app_version()
-        with app_profiles.app_profile_scope(version):
-            with debug_trace.tracing(collector, offline=offline):
-                _run(src, field_path, body or "", base_url or "", rule, int(item_index or 0), variables, result)
+        with debug_trace.tracing(collector, offline=offline):
+            _run(src, field_path, body or "", base_url or "", rule, int(item_index or 0), variables, result)
     except Exception as exc:  # noqa: BLE001 - a broken rule must never break the caller
         result.ok = False
         result.error = f"{type(exc).__name__}: {exc}"
+    if getattr(marks, "unjudged_regex", 0):  # what was read without it is not what the App reads
+        result.ok = False
+        result.error = UNJUDGED
+        result.data["unjudged"] = True
+    marks.unjudged_regex = before
     if blocked:
         result.warnings.append("规则内 JS 发起了网络请求，离线重放已拦截")
         result.data["blockedRequests"] = blocked[:10]
@@ -159,11 +167,10 @@ def evaluate_field(
     rule: str | None = None,
     item_index: int = 0,
     variables: dict[str, Any] | None = None,
-    app_version: str | None = None,
 ) -> RuleTestResult:
     """Offline evaluation of a field the validation chain itself does not read (debug engine 'extra' fields)."""
     return test_rule(src, field_path, body=body, base_url=base_url, rule=rule, item_index=item_index,
-                     app_version=app_version, variables=variables, offline=True)
+                     variables=variables, offline=True)
 
 
 def test_rule_on_session(
@@ -173,7 +180,6 @@ def test_rule_on_session(
     *,
     rule: str | None = None,
     item_index: int = 0,
-    app_version: str | None = None,
     online: bool = False,
 ) -> RuleTestResult:
     """Single-field test on the last saved response of the field's stage (what the workbench's '▶' button does)."""
@@ -187,7 +193,7 @@ def test_rule_on_session(
         return result
     variables = getattr(session, "variables", None)
     return test_rule(src, field_path, body=entry.body or "", base_url=entry.final_url or entry.url, rule=rule,
-                     item_index=item_index, app_version=app_version, variables=variables, offline=not online)
+                     item_index=item_index, variables=variables, offline=not online)
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +203,7 @@ def test_rule_on_session(
 def _run(src: dict[str, Any], field_path: str, body: str, base_url: str, rule: str | None, item_index: int,
          variables: dict[str, Any] | None, result: RuleTestResult) -> None:
     vsp = _vsp()
+    vsp.script_cut_short(reset=True)
     spec = FIELD_KIND.get(field_path)
     if spec is None:
         result.error = f"不支持的字段: {field_path}"
@@ -258,7 +265,7 @@ def _run(src: dict[str, Any], field_path: str, body: str, base_url: str, rule: s
         value = vsp.legado_get_string_value(values).strip()
         _set_single(result, vsp.resolve_url_preserving_options(value, base_url) if value else "")
     elif kind == "urlList":
-        raw_values = vsp.legado_string_list_values(vsp.evaluate_rule(rule_text, body, runtime, ctype))
+        raw_values = vsp.legado_string_list_values(vsp.evaluate_rule(rule_text, body, runtime, ctype, scripts_receive_list=True))
         urls = [vsp.resolve_url_preserving_options(value, base_url) for value in raw_values]
         result.values = [_clip(value) for value in urls[:MAX_VALUES]]
         result.value = result.values[0] if result.values else ""
@@ -300,6 +307,11 @@ def _set_single(result: RuleTestResult, value: str) -> None:
 
 def _finish_script_errors(runtime: Any, result: RuleTestResult, produced: bool) -> None:
     sink = getattr(runtime, "script_error_sink", None) or []
+    if not produced:
+        # said before anything else: the script did not fail and did not "find nothing", it was stopped here
+        result.error = {"time": SCRIPT_TOO_LONG, "memory": SCRIPT_TOO_BIG}.get(_vsp().script_cut_short(), result.error)
+        if result.error in (SCRIPT_TOO_LONG, SCRIPT_TOO_BIG):
+            return
     errors = [str(entry.get("message") or "") for entry in sink if entry.get("kind") == "error"]
     compat = [str(entry.get("message") or "") for entry in sink if entry.get("kind") == "compat"]
     if errors:

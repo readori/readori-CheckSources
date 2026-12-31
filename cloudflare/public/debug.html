@@ -43,12 +43,18 @@
     pre.view { max-height: 420px; overflow: auto; background: var(--soft); border-radius: 10px; padding: 10px; white-space: pre-wrap; word-break: break-all; margin: 0; }
     .sugg { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; margin: 8px 0; }
     .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+    .with-info { display: flex; align-items: center; gap: 6px; } .with-info > h1, .with-info > h2, .with-info > label, .with-info > p { margin: 0; }
+    button.info { display: inline-grid; place-items: center; flex: none; width: 22px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--dim); }
+    button.info svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    button.info:hover, button.info[aria-expanded=true] { color: var(--accent); background: var(--soft); }
+    .side-info { display: flex; align-items: flex-start; gap: 6px; } .side-info > details { flex: 0 1 auto; min-width: 0; } .side-info > details[open] { flex: 1; }
     #msg { min-height: 1.4em; margin: 6px 0 0; }
   </style>
 </head>
 <body>
-  <h1>Readori 书源调试工作台</h1>
-  <p>在浏览器里编辑书源，按 App 的规则逐步调试（搜索 → 详情 → 目录 → 正文），看每一步的请求与解析结果，一键验证修复。验证与请求都在服务器上执行；需要访问令牌。<a href="index.html">返回验证控制台</a></p>
+  <div class="with-info"><h1>Readori 书源调试工作台</h1><button type="button" class="info" aria-label="说明：这个页面" title="说明" aria-expanded="false" aria-controls="aboutPage"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+  <p id="aboutPage" hidden>在浏览器里编辑书源，按 App 的规则逐步调试（搜索 → 详情 → 目录 → 正文），看每一步的请求与解析结果，一键验证修复。需要访问令牌。</p>
+  <p><a href="index.html">返回验证控制台</a></p>
 
   <section>
     <details id="tokenBox">
@@ -61,30 +67,30 @@
   </section>
 
   <section>
-    <h2>① 书源</h2>
+    <div class="with-info"><h2>① 书源</h2><button type="button" class="info" aria-label="说明：书源" title="说明" aria-expanded="false" aria-controls="aboutSource"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+    <p id="aboutSource" class="hint" hidden>按最新版 App 判定。单条书源不要超过 256 KB。</p>
     <div class="row">
       <div><label for="sourceFile">选择书源 JSON 文件</label><input id="sourceFile" type="file" accept="application/json,.json"></div>
-      <div><label for="sourceSelect">书源（文件里有多条时选择一条）</label><select id="sourceSelect" disabled></select></div>
-      <div class="fit"><label for="appVersion">App 版本</label>
-        <select id="appVersion"><option value="1.1.1" selected>1.1.1（当前公开版）</option><option value="1.1.2">1.1.2（下一版）</option></select></div>
+      <div><div class="with-info"><label for="sourceSelect">书源</label><button type="button" class="info" aria-label="说明：选择哪一条书源" title="说明" aria-expanded="false" aria-controls="aboutSelect"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div><select id="sourceSelect" disabled></select><p id="aboutSelect" class="hint" hidden>文件里有多条时选择一条。</p></div>
     </div>
     <label for="pasteSource">或粘贴书源 JSON</label>
     <textarea id="pasteSource" rows="3" placeholder='{"bookSourceName":"…","bookSourceUrl":"https://…", …}'></textarea>
     <div><button id="loadPaste">载入粘贴的书源</button></div>
-    <p class="hint">单条书源不要超过 256 KB。书源只在本页和服务器内存里存在，不会保存；刷新页面后需要重新载入。</p>
+    <p class="hint">书源会发到服务器执行，只暂存在内存里，不会保存；刷新页面后需要重新载入。</p>
   </section>
 
   <section id="editorSection" hidden>
     <h2>② 编辑</h2>
     <div class="row">
       <div class="fit"><button id="undo">撤销</button><button id="redo">重做</button><button id="reset">还原为载入时的样子</button></div>
-      <div class="fit"><label for="itemIndex">列表项序号（测字段用）</label><input id="itemIndex" type="number" min="0" value="0" style="width:90px"></div>
+      <div class="fit"><div class="with-info"><label for="itemIndex">列表项序号</label><button type="button" class="info" aria-label="说明：列表项序号" title="说明" aria-expanded="false" aria-controls="aboutIndex"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div><input id="itemIndex" type="number" min="0" value="0" style="width:90px"><p id="aboutIndex" class="hint" hidden>测字段时用列表里的第几项，从 0 开始。</p></div>
     </div>
-    <details>
-      <summary class="hint">离线响应体（可选）：粘贴一段网页或接口响应，字段旁的 ▶ 会直接用它测规则，不需要先调试</summary>
+    <div class="side-info"><details>
+      <summary class="hint">离线响应体（可选）</summary>
       <div class="row"><div><input id="pasteBase" type="text" placeholder="这段响应的页面地址（用来补全相对链接），例如 https://example.com/search?q=1"></div></div>
       <textarea id="pasteBody" rows="4" placeholder="HTML 或 JSON 响应体（不超过 1 MB）"></textarea>
-    </details>
+    </details><button type="button" class="info" aria-label="说明：离线响应体" title="说明" aria-expanded="false" aria-controls="aboutOffline"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+    <p id="aboutOffline" class="hint" hidden>粘贴一段网页或接口响应，字段旁的 ▶ 会直接用它测规则，不需要先调试。</p>
     <div id="editorTabs" class="tabs" role="tablist"></div>
     <div id="editorPanels"></div>
   </section>
@@ -92,7 +98,7 @@
   <section id="runSection" hidden>
     <h2>③ 调试</h2>
     <div class="row">
-      <div><label for="debugKey">调试关键字（留空 = 完整校验，和批量验证同一条路径）</label><input id="debugKey" type="text" spellcheck="false" placeholder="关键词 / 详情页链接 / 标题::发现链接 / ++目录链接 / --正文链接"></div>
+      <div><div class="with-info"><label for="debugKey">调试关键字</label><button type="button" class="info" aria-label="说明：调试关键字" title="说明" aria-expanded="false" aria-controls="aboutKey"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div><p id="aboutKey" class="hint" hidden>留空 = 完整校验，和批量验证同一条路径。</p><input id="debugKey" type="text" spellcheck="false" placeholder="关键词 / 详情页链接 / 标题::发现链接 / ++目录链接 / --正文链接"></div>
     </div>
     <div>
       <button class="chip" id="chipSearch">校验关键字</button>
@@ -129,10 +135,11 @@
     </div>
     <div id="panel-compare" class="panel" hidden><div id="compareView" class="hint">点「修复前后对比」后这里显示原书源与当前书源的逐阶段结果。</div></div>
     <div id="panel-export" class="panel" hidden>
-      <p>导出当前书源（带 <code>// Fixed:</code> 注释和更新时间）与修复报告 <code>fix-report.json</code>。</p>
       <label style="font-weight:400"><input type="checkbox" id="exOnlyChanged"> 没有修改就不导出</label>
-      <label style="font-weight:400"><input type="checkbox" id="exKeepUrl"> 保持原来的 bookSourceUrl（域名迁移时不新增一条书源）</label>
-      <div><button id="btnExport" class="primary">下载 fixed.json 和 fix-report.json</button></div>
+      <div class="with-info"><label style="font-weight:400"><input type="checkbox" id="exKeepUrl"> 保持原来的 bookSourceUrl</label><button type="button" class="info" aria-label="说明：保持原来的 bookSourceUrl" title="说明" aria-expanded="false" aria-controls="aboutKeepUrl"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+      <p id="aboutKeepUrl" class="hint" hidden>域名迁移时不新增一条书源。</p>
+      <div class="with-info"><button id="btnExport" class="primary">下载 fixed.json 和 fix-report.json</button><button type="button" class="info" aria-label="说明：导出的内容" title="说明" aria-expanded="false" aria-controls="aboutExport"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v5M12 7.8v.3"/></svg></button></div>
+      <p id="aboutExport" class="hint" hidden>导出当前书源（带 <code>// Fixed:</code> 注释和更新时间）与修复报告 <code>fix-report.json</code>。</p>
       <div id="exportInfo" class="hint"></div>
     </div>
   </section>
@@ -142,6 +149,14 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+// ⓘ: an explanation stays hidden until its button is pressed (mouse, Enter or Space); pressing again hides it.
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button.info");
+  if (!button) return;
+  const text = document.getElementById(button.getAttribute("aria-controls"));
+  text.hidden = !text.hidden;
+  button.setAttribute("aria-expanded", String(!text.hidden));
+});
 
 // ---- DOM helper (all dynamic text goes through textContent / text nodes, never innerHTML) -----------------
 function h(tag, attrs, ...kids) {
@@ -204,7 +219,7 @@ const FIELD_SPEC = [
   { group: "基本", path: "bookSourceName", label: "书源名称", hint: "显示在书源列表里的名字" },
   { group: "基本", path: "bookSourceUrl", label: "书源地址", hint: "站点首页，相对链接都以它为基准；也是书源的唯一标识，改了会变成新书源" },
   { group: "基本", path: "bookSourceGroup", label: "分组", hint: "逗号分隔" },
-  { group: "基本", path: "bookSourceType", label: "类型", hint: "0 文字 · 1 音频 · 2 图片 · 3 文件", type: "num" },
+  { group: "基本", path: "bookSourceType", label: "类型", hint: "0 文字 · 1 音频 · 2 图片 · 3 文件 · 4 视频", type: "num" },
   { group: "基本", path: "enabled", label: "启用", hint: "关掉的书源批量验证直接判失效", type: "bool" },
   { group: "基本", path: "header", label: "请求头", hint: "JSON 对象，例如 {\"User-Agent\":\"Mozilla/5.0 …\",\"Referer\":\"https://…\"}（键区分大小写）", multi: true },
   { group: "基本", path: "searchUrl", label: "搜索地址", hint: "可用 {{key}} {{page}}；POST 写成 地址,{\"method\":\"POST\",\"body\":\"k={{key}}\"}；GBK 站加 {\"charset\":\"gbk\"}", multi: true },
@@ -213,15 +228,15 @@ const FIELD_SPEC = [
   { group: "基本", path: "bookSourceComment", label: "备注", hint: "导出时会写入 // Fixed: 修复记录", multi: true },
   { group: "搜索", path: "ruleSearch.checkKeyWord", label: "校验关键字", hint: "验证时用它搜索；留空则用站点常见词", plain: true },
   ...["bookList:书籍列表:每一项就是一本书；JSON 用 $.data[*]，网页用 class.x@tag.li 或 @CSS:ul>li", "name:书名:相对列表项求值", "author:作者:", "kind:分类:", "wordCount:字数:", "lastChapter:最新章节:", "intro:简介:", "coverUrl:封面链接:懒加载图常在 data-original / data-src，不是 src", "bookUrl:详情页链接:相对链接会按搜索页地址补全"]
-    .map((s) => s.split(":")).map(([n, l, hint]) => ({ group: "搜索", path: `ruleSearch.${n}`, label: l, hint, multi: n === "bookList" })),
+    .map((s) => s.split(":")).map(([n, l, ...hint]) => ({ group: "搜索", path: `ruleSearch.${n}`, label: l, hint: hint.join(":"), multi: n === "bookList" })),
   ...["bookList:书籍列表:为空时沿用搜索规则", "name:书名:", "author:作者:", "kind:分类:", "wordCount:字数:", "lastChapter:最新章节:", "intro:简介:", "coverUrl:封面链接:", "bookUrl:详情页链接:"]
-    .map((s) => s.split(":")).map(([n, l, hint]) => ({ group: "发现", path: `ruleExplore.${n}`, label: l, hint })),
+    .map((s) => s.split(":")).map(([n, l, ...hint]) => ({ group: "发现", path: `ruleExplore.${n}`, label: l, hint: hint.join(":") })),
   ...["init:预处理:先取出一段，下面的规则都在这段上求值", "name:书名:", "author:作者:", "kind:分类:", "wordCount:字数:", "lastChapter:最新章节:", "intro:简介:", "coverUrl:封面链接:", "tocUrl:目录链接:为空时 App 把详情页当目录页"]
-    .map((s) => s.split(":")).map(([n, l, hint]) => ({ group: "详情", path: `ruleBookInfo.${n}`, label: l, hint })),
+    .map((s) => s.split(":")).map(([n, l, ...hint]) => ({ group: "详情", path: `ruleBookInfo.${n}`, label: l, hint: hint.join(":") })),
   ...["chapterList:目录列表:每一项就是一章", "chapterName:章节名称:", "chapterUrl:章节链接:", "nextTocUrl:目录下一页:多页目录必填；返回多个链接 = 并发抓取", "updateTime:更新时间:", "isVolume:是否卷名:", "isVip:是否 VIP:", "isPay:是否付费:"]
-    .map((s) => s.split(":")).map(([n, l, hint]) => ({ group: "目录", path: `ruleToc.${n}`, label: l, hint })),
+    .map((s) => s.split(":")).map(([n, l, ...hint]) => ({ group: "目录", path: `ruleToc.${n}`, label: l, hint: hint.join(":") })),
   ...["content:正文内容:@html / @text；末尾 ##正则##替换 可内联净化", "title:章节名称:", "nextContentUrl:正文下一页:分页正文才需要", "webJs:webJs:需要浏览器渲染的页面，App 内才能执行", "replaceRegex:正文净化:##正则 或 ##正则##替换；多个用 | 合并"]
-    .map((s) => s.split(":")).map(([n, l, hint]) => ({ group: "正文", path: `ruleContent.${n}`, label: l, hint, multi: n === "content" })),
+    .map((s) => s.split(":")).map(([n, l, ...hint]) => ({ group: "正文", path: `ruleContent.${n}`, label: l, hint: hint.join(":"), multi: n === "content" })),
 ];
 const GROUPS = ["基本", "搜索", "发现", "详情", "目录", "正文", "JSON"];
 const RULE_KEYS = ["ruleSearch", "ruleExplore", "ruleBookInfo", "ruleToc", "ruleContent"];
@@ -297,6 +312,11 @@ function renderEditor() {
     panels.append(panel);
   }
 }
+function infoButton(target, about) {
+  const button = document.querySelector("button.info").cloneNode(true);  // the page's own ⓘ, closed
+  for (const [name, value] of [["aria-label", `说明：${about}`], ["aria-expanded", "false"], ["aria-controls", target]]) button.setAttribute(name, value);
+  return button;
+}
 function renderField(spec) {
   const id = `f-${spec.path.replace(/\./g, "-")}`;
   let input;
@@ -305,8 +325,8 @@ function renderField(spec) {
   else input = h("input", { type: "text", id, spellcheck: "false", onchange: (e) => commitField(spec.path, spec.type === "num" ? (e.target.value === "" ? "" : Number(e.target.value)) : e.target.value) });
   fieldEls[spec.path] = input;
   const testable = spec.path.startsWith("rule") && !spec.plain;
-  const head = h("div", { class: "head" }, h("label", { for: id, text: spec.label }), testable ? h("button", { class: "run", title: "用保存的响应（或上面粘贴的响应体）离线测这条规则", onclick: () => testRule(spec.path), text: "▶" }) : null);
-  return h("div", { class: "field", "data-path": spec.path }, head, input, spec.hint ? h("div", { class: "hint", text: spec.hint }) : null, h("div", { class: "rt-slot" }));
+  const head = h("div", { class: "head" }, h("div", { class: "with-info" }, h("label", { for: id, text: spec.label }), spec.hint ? infoButton(`${id}-hint`, spec.label) : null), testable ? h("button", { class: "run", title: "用保存的响应（或上面粘贴的响应体）离线测这条规则", onclick: () => testRule(spec.path), text: "▶" }) : null);
+  return h("div", { class: "field", "data-path": spec.path }, head, input, spec.hint ? h("div", { class: "hint", id: `${id}-hint`, hidden: true, text: spec.hint }) : null, h("div", { class: "rt-slot" }));
 }
 function refreshEditor() {
   if (!state.working) return;
@@ -397,7 +417,7 @@ function showRuleResult(path, result, error) {
 }
 async function testRule(path) {
   if (!state.working) return;
-  const body = { source: state.working, field: path, appVersion: $("appVersion").value, itemIndex: Math.max(0, Number($("itemIndex").value) || 0) };
+  const body = { source: state.working, field: path, itemIndex: Math.max(0, Number($("itemIndex").value) || 0) };
   const pasted = $("pasteBody").value;
   if (pasted.trim()) { body.body = pasted; if ($("pasteBase").value.trim()) body.baseUrl = $("pasteBase").value.trim(); }
   else if (state.session) {
@@ -526,7 +546,7 @@ async function startRun(mode, step = false) {
   if (!accessToken) return message(needToken().message, true);
   commitFocused();
   stopStream(); resetResults(); selectTab("result", "log");
-  const body = { mode, source: state.working, key: mode === "debug" ? $("debugKey").value.trim() : "", step: step && mode === "debug", appVersion: $("appVersion").value, timeoutSeconds: 60 };
+  const body = { mode, source: state.working, key: mode === "debug" ? $("debugKey").value.trim() : "", step: step && mode === "debug", timeoutSeconds: 60 };
   if (mode === "compare") body.original = state.original;
   setRunning(true); $("runStatus").textContent = "启动中…"; message("");
   const abort = new AbortController(); state.abort = abort;
@@ -545,7 +565,7 @@ function handleStream(item, mode) {
   if (item.type === "trace" || item.type === "pause") return logLine(item.data);
   if (item.type !== "done") return;
   const done = item.data || {};
-  const okText = { pass: "通过", fail: "未通过", needsInteraction: "需要登录/验证", timeout: "超时", cancelled: "已停止", error: "出错" };
+  const okText = { pass: "通过", readable: "可以阅读，发现失效", fail: "未通过", needsInteraction: "需要登录/验证", needsAppCheck: "需在 App 确认", timeout: "超时", cancelled: "已停止", error: "出错" };
   $("runStatus").textContent = `完成：${okText[done.status] || done.status}`;
   if (state.lastPauseEl) { for (const b of state.lastPauseEl.querySelectorAll("button")) b.disabled = true; }
   if (mode === "validate" && done.result) { state.afterResult = done.result; if (!state.beforeResult) state.beforeResult = null; }
@@ -607,7 +627,7 @@ function renderSuggestion(s) {
 async function previewSuggestion(s, online, result, apply) {
   result.hidden = false; result.className = "rt"; result.textContent = online ? "联网预览中（最长约 1 分钟）…" : "预览中…";
   try {
-    const data = await post("/api/debug/preview", { sessionId: state.session.id, suggestionId: s.id, source: state.working, online, appVersion: $("appVersion").value });
+    const data = await post("/api/debug/preview", { sessionId: state.session.id, suggestionId: s.id, source: state.working, online });
     result.className = `rt ${data.ok ? "good" : "bad"}`;
     result.textContent = `${data.summary || ""}${(data.warnings || []).length ? `\n⚠ ${data.warnings.join("；")}` : ""}`;
     if (data.apply_allowed) apply.disabled = false;
@@ -657,7 +677,7 @@ async function exportFiles() {
   try {
     const data = await post("/api/debug/export", {
       entries: [{ original: state.original, working: state.working, changes: state.changes, codes, before: state.beforeResult, after: state.afterResult }],
-      onlyChanged: $("exOnlyChanged").checked, keepSourceUrl: $("exKeepUrl").checked, appVersion: $("appVersion").value,
+      onlyChanged: $("exOnlyChanged").checked, keepSourceUrl: $("exKeepUrl").checked,
     });
     if (!data.count) return ($("exportInfo").textContent = "没有可导出的内容（书源没有修改）。");
     download("fixed.json", JSON.stringify(data.sources, null, 2));

@@ -267,9 +267,9 @@ def test_b6_first_category_skips_action_buttons_and_title_only_headers_for_scrip
 
 def test_b6_title_only_first_line_is_a_header_not_a_url_when_validating() -> None:
     """BookSource.parseExploreUrlField (BookSource.swift:1140-1175): a segment without `::` is a title-only header
-    (潇湘书院 starts with the line `排行`; the old reading requested `GET /排行`, a 404)."""
+    (one source starts with the line `排行`; the old reading requested `GET /排行`, a 404)."""
     runtime = _runtime()
-    text = "                       排行      \n潇湘票榜::/rank/xxyuepiao\n新书榜::/rank/new"
+    text = "                       排行      \n月票榜::/rank/xxyuepiao\n新书榜::/rank/new"
     assert vsp.build_first_explore_url(text, runtime, resolve_categories=True) == f"{BASE}/rank/xxyuepiao"
     assert vsp.build_first_explore_url("排行", runtime, resolve_categories=True) is None
     # static checks keep the lenient reading (source_has_absolute_entry_point / fallback_base_url_from_entry_point)
@@ -319,7 +319,7 @@ def test_b7_explore_category_that_is_the_home_page_is_judged_by_the_rule(monkeyp
     install(monkeypatch, {f"{BASE}/": LIST.format(n=5), f"{BASE}": LIST.format(n=5)})
     urls, runtime = _candidates(_src(exploreUrl="首页::/", ruleExplore=dict(RULES)))
     assert urls == [f"{BASE}/book/5"]
-    assert (runtime.variables or {}).get("__exploreFailed") is None
+    assert not runtime.explore_link_empty
 
 
 def test_b7_search_keeps_its_landing_page_guard(monkeypatch) -> None:
@@ -328,11 +328,12 @@ def test_b7_search_keeps_its_landing_page_guard(monkeypatch) -> None:
     assert urls == []
 
 
-def test_b7_explore_category_without_books_still_fails_the_source(monkeypatch) -> None:
+def test_b7_explore_category_without_books_finds_nothing(monkeypatch) -> None:
     install(monkeypatch, {"/search?q=%E6%88%91%E7%9A%84": LIST.format(n=1), f"{BASE}/": EMPTY}, default=EMPTY)
     src = _src(searchUrl=f"{BASE}/search?q={{{{key}}}}", exploreUrl="首页::/", ruleSearch=dict(RULES), ruleExplore=dict(RULES))
-    urls, runtime = _candidates(src)
-    assert urls and (runtime.variables or {}).get("__exploreFailed") == "1"
+    runtime = vsp.make_runtime(src)
+    urls, _base = vsp.fetch_book_candidates(requests.Session(), src, runtime, modes=("explore",))
+    assert urls == [] and not runtime.explore_link_empty
 
 
 # ------------------------------------------------------------------------------------------- B8  home page probe

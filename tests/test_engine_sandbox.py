@@ -354,7 +354,7 @@ def test_js_ajax_request_replay_is_guarded(local_server) -> None:
 
 def test_cli_block_private_network_option(monkeypatch, tmp_path: Path) -> None:
     seen: list[bool] = []
-    monkeypatch.setattr(validator, "_run_main", lambda args, version: seen.append(net_guard.network_allows_private()) or 0)
+    monkeypatch.setattr(validator, "_run_main", lambda args: seen.append(net_guard.network_allows_private()) or 0)
     assert validator.main(["--input", str(tmp_path)]) == 0
     assert validator.main(["--input", str(tmp_path), "--block-private-network"]) == 0
     assert seen == [True, False]
@@ -377,7 +377,7 @@ def test_server_scopes_each_job_with_its_network_setting(monkeypatch, tmp_path: 
             source = {"bookSourceName": "A", "bookSourceUrl": "https://example.com", "searchUrl": "/s?q={{key}}", "ruleSearch": {}}
             service.store.create_job("job", server.prepare_source_groups([source]), {}, "x.json")
             seen: list[bool] = []
-            monkeypatch.setattr(service, "_run_job_in_profile", lambda job_id: seen.append(net_guard.network_allows_private()))
+            monkeypatch.setattr(service, "_run_job_stages", lambda job_id: seen.append(net_guard.network_allows_private()))
             service._run_job("job")
             assert seen == [allow]
             assert net_guard.network_allows_private() is True  # scope does not leak out of the job

@@ -268,14 +268,13 @@ def _ua_session(stage: str = "search", url: str = "http://old.example.com/search
     return s
 
 
-def test_f3_retry_with_browser_headers_adds_user_agent() -> None:
+def test_f3_does_not_suggest_the_user_agent_the_app_sends_anyway() -> None:
     src = base_src()
-    src["header"] = None
     del src["header"]
-    (f3,) = fs.suggest(src, _ua_session())
+    assert fs.suggest(src, _ua_session()) == []
+    (f3,) = fs.suggest(src, _ua_session(stage="info", url="http://old.example.com/book/1"))
     assert f3.code == "F3" and f3.confidence == "high" and f3.preview_kind == "online"
-    new = json.loads(f3.patch[0]["new"])
-    assert new["User-Agent"].startswith("Mozilla/5.0")
+    assert json.loads(f3.patch[0]["new"]) == {"Referer": "http://old.example.com/"}
     assert f3.patch[0]["path"] == "header" and f3.patch[0]["old"] is None
 
 
@@ -304,15 +303,6 @@ def test_f3_normalizes_lowercase_header_keys_on_403() -> None:
     (f3,) = fs.suggest(src, s)
     assert f3.confidence == "medium"
     assert json.loads(f3.patch[0]["new"]) == {"User-Agent": "Mozilla/5.0 X", "Referer": "http://old.example.com/"}
-
-
-def test_f3_weak_signal_adds_user_agent_when_header_has_none() -> None:
-    src = base_src()
-    del src["header"]
-    s = FakeSession()
-    s.fetch("search", "http://old.example.com/search?q=1", status=200, body="  ")
-    (f3,) = fs.suggest(src, s)
-    assert f3.confidence == "medium" and "User-Agent" in json.loads(f3.patch[0]["new"])
 
 
 def test_f3_negatives() -> None:
@@ -380,7 +370,7 @@ def test_f8_does_not_block_other_stages() -> None:
     s = _cf_session(stage="search")
     s.fetch("info", "http://old.example.com/b/1", status=403, body="no", attempt=0)
     s.fetch("info", "http://old.example.com/b/1", status=200, body="<html>ok</html>", attempt=1)
-    assert set(codes(fs.suggest(base_src(), s))) == {"F8", "F3"}
+    assert set(codes(fs.suggest({**base_src(), "header": {"User-Agent": "okhttp/4"}}, s))) == {"F8", "F3"}
 
 
 # -- F4 -------------------------------------------------------------------------------------
@@ -670,7 +660,7 @@ def test_suggest_empty_session_and_ordering() -> None:
     s.fetch("search", f"{OLD}/search?q=2", body="<html>ok</html>", status=200, attempt=1)
     s.fetch("search", f"{OLD}/search?q=1", body=_cover_page())  # latest successful search response
     s.list_event("search", 3)
-    result = fs.suggest(base_src(), s)
+    result = fs.suggest({**base_src(), "header": {"User-Agent": "okhttp/4"}}, s)
     assert codes(result) == ["F3", "F5", "F6", "F7"]
     assert all(isinstance(json.dumps(x.to_dict(), ensure_ascii=False), str) for x in result)
 
@@ -761,12 +751,11 @@ def test_f2_online_preview_reruns_with_patched_source(monkeypatch: pytest.Monkey
     monkeypatch.setattr(fs, "_load_debug_engine", lambda: engine)
     s = _gbk_session()
     (f2,) = fs.suggest(base_src(), s)
-    outcome = fs.preview(base_src(), f2, s, online=True, app_version="1.1.2")
+    outcome = fs.preview(base_src(), f2, s, online=True)
     assert outcome["ok"] is True and outcome["apply_allowed"] is True
     assert outcome["before"]["bookListCount"] == 0 and outcome["after"]["bookListCount"] == 5
     (patched, key, kwargs), = engine.calls
     assert patched["searchUrl"].endswith('{"charset":"gbk"}') and key == "我的"
-    assert kwargs["app_version"] == "1.1.2"
     assert base_src()["searchUrl"] == "/search?q={{key}}"
 
 
@@ -791,8 +780,7 @@ def test_online_preview_without_flag_or_engine(monkeypatch: pytest.MonkeyPatch) 
 def test_f3_and_f1_online_preview_use_the_full_pipeline_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     def decide(src: dict, key: str) -> list[dict]:
         header = src.get("header")
-        has_ua = isinstance(header, str) and "Mozilla" in header
-        return _auto_run(has_ua)
+        return _auto_run(isinstance(header, str) and "Referer" in header)
 
     engine = StubEngine(decide)
     monkeypatch.setattr(fs, "_load_debug_engine", lambda: engine)
@@ -897,11 +885,10 @@ def test_rule_tester_result_objects_are_normalised(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(fs, "USE_RULE_TESTER", True)
     monkeypatch.setattr(fs, "_load_rule_tester", lambda: Tester)
-    out = fs._run_rule(base_src(), "ruleToc.nextTocUrl", body="<a/>", base_url=f"{OLD}/book/1/", rule="r",
-                       app_version="1.1.1")
+    out = fs._run_rule(base_src(), "ruleToc.nextTocUrl", body="<a/>", base_url=f"{OLD}/book/1/", rule="r")
     assert out["ok"] and out["values"] == ["http://old.example.com/book/1/?p=2"] and out["count"] == 1
     call = Tester.calls[0]
-    assert call["offline"] is True and call["rule"] == "r" and call["app_version"] == "1.1.1" and call["item_index"] == 0
+    assert call["offline"] is True and call["rule"] == "r" and "app_version" not in call and call["item_index"] == 0
 
 
 def test_run_rule_never_raises() -> None:
@@ -928,16 +915,16 @@ def fixture_site_env() -> Any:
         patch.undo()
 
 
-def _real_run(src: dict, key: str, version: str = "1.1.1") -> Any:
+def _real_run(src: dict, key: str) -> Any:
     from validator import debug_engine
 
-    return debug_engine.debug_source(copy.deepcopy(src), key, None, app_version=version)
+    return debug_engine.debug_source(copy.deepcopy(src), key, None)
 
 
-def _validates(src: dict, version: str = "1.1.1") -> bool:
+def _validates(src: dict) -> bool:
     from validator import debug_engine
 
-    return bool(debug_engine.validate_one(copy.deepcopy(src), app_version=version)["passed"])
+    return bool(debug_engine.validate_one(copy.deepcopy(src))["passed"])
 
 
 def _apply(src: dict, suggestion: fs.Suggestion) -> dict:
@@ -1002,7 +989,7 @@ def test_online_preview_search_key_stops_after_the_list(fixture_site_env: Any) -
         if event.get("kind") == "list" and event.get("field") == "bookList":
             raise debug_trace.DebugCancelled()
 
-    result = debug_engine.debug_source(copy.deepcopy(src), "我的", on_event, app_version="1.1.1", timeout=30)
+    result = debug_engine.debug_source(copy.deepcopy(src), "我的", on_event, timeout=30)
     assert result.status == "cancelled" and result.message == "■ 已停止"
     lists = [e for e in seen if e["kind"] == "list"]
     assert len(lists) == 1 and lists[0]["count"] == 2 and seen[-1]["kind"] == "verdict"

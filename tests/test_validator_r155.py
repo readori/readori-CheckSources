@@ -9,7 +9,7 @@ H   a tocUrl RULE result is not run through the unusable / single-chapter heuris
 G   `globalThis.headers/variables`: a source's own `let headers` is legal.
 E   Java/ICU `.` does not match `\\r \\u0085 \\u2028 \\u2029`.
 F   Jsoup-style attribute serialisation (always double quotes, `&quot;`, `&amp;`).
-C/N App profile 1.1.2 only: list rule with trailing `@put:{}`, leading-dot JSON path = `$..` deep scan.
+C/N list rule with trailing `@put:{}`, leading-dot JSON path = `$..` deep scan.
 """
 from __future__ import annotations
 
@@ -316,7 +316,7 @@ def test_m_css_rule_with_lt_in_a_list_rule() -> None:
 
 # ------------------------------------------------------------------------------------------------ L java.getElements
 
-SFACG = (
+SAMPLE_E = (
     '<div class="mulu_list"><a href="/c/1">一</a><a href="/c/2">二</a></div>'
     '<div class="mulu_list"><a href="/c/3">三</a></div>'
 )
@@ -331,12 +331,12 @@ def test_l_rule_detection() -> None:
 
 
 def test_l_select_elements_by_rule_json_rows() -> None:
-    rows = json.loads(vsp.select_elements_by_rule_json("tag.a", SFACG, _runtime()))
+    rows = json.loads(vsp.select_elements_by_rule_json("tag.a", SAMPLE_E, _runtime()))
     assert [row["text"] for row in rows] == ["一", "二", "三"] and rows[0]["href"] == "/c/1"
-    assert json.loads(vsp.select_elements_by_rule_json("@@tag.a.1", SFACG, _runtime()))[0]["text"] == "二"
-    assert json.loads(vsp.select_elements_by_rule_json("a", SFACG, _runtime())) is None  # plain CSS: JS keeps its path
-    assert json.loads(vsp.select_elements_by_rule_json("class.mulu_list@tag.a.-1", SFACG, _runtime()))[0]["text"] == "三"
-    assert json.loads(vsp.select_elements_by_rule_json("tag.zzz", SFACG, _runtime())) == []
+    assert json.loads(vsp.select_elements_by_rule_json("@@tag.a.1", SAMPLE_E, _runtime()))[0]["text"] == "二"
+    assert json.loads(vsp.select_elements_by_rule_json("a", SAMPLE_E, _runtime())) is None  # plain CSS: JS keeps its path
+    assert json.loads(vsp.select_elements_by_rule_json("class.mulu_list@tag.a.-1", SAMPLE_E, _runtime()))[0]["text"] == "三"
+    assert json.loads(vsp.select_elements_by_rule_json("tag.zzz", SAMPLE_E, _runtime())) == []
     assert json.loads(vsp.select_elements_by_rule_json("tag.a", '{"a": 1}', _runtime())) is None
 
 
@@ -348,12 +348,12 @@ def test_l_js_bridge_get_elements_and_get_element_use_legado_rules() -> None:
         "var s = java.getElement('@@tag.a.1').text();"
         "n + '|' + s"
     )
-    assert vsp.evaluate_js(script, SFACG, runtime) == "3|二"
+    assert vsp.evaluate_js(script, SAMPLE_E, runtime) == "3|二"
 
 
 @needs_quickjs
 def test_l_js_bridge_set_content_element_then_get_elements_chain() -> None:
-    """The sfacg toc script: volumes -> setContent(volume) -> getElements(tag.a) of THAT volume."""
+    """The sample-e toc script: volumes -> setContent(volume) -> getElements(tag.a) of THAT volume."""
     script = (
         "var out = [];"
         "java.getElements('class.mulu_list').toArray().forEach(function(vol){"
@@ -362,21 +362,21 @@ def test_l_js_bridge_set_content_element_then_get_elements_chain() -> None:
         "});"
         "out.join('|')"
     )
-    assert vsp.evaluate_js(script, SFACG, _runtime()) == "一,二|三"
+    assert vsp.evaluate_js(script, SAMPLE_E, _runtime()) == "一,二|三"
 
 
 @needs_quickjs
 def test_l_js_bridge_plain_css_selectors_keep_working_and_support_index_pseudo() -> None:
     runtime = _runtime()
-    assert vsp.evaluate_js("java.getElements('a', result).size()", SFACG, runtime) == "3"
-    assert vsp.evaluate_js("java.getElements('a:lt(1)', result).size()", SFACG, runtime) == "2"
+    assert vsp.evaluate_js("java.getElements('a', result).size()", SAMPLE_E, runtime) == "3"
+    assert vsp.evaluate_js("java.getElements('a:lt(1)', result).size()", SAMPLE_E, runtime) == "2"
 
 
 # --------------------------------------------------------------------------------------------------------- H tocUrl
 
 
 def test_h_toc_url_rule_result_is_not_filtered_by_the_unusable_toc_heuristics(monkeypatch) -> None:
-    """ruleToc / tocUrl `text.more@href` yields a legal `/category/..` URL (ruarourou): with a tocUrl rule only the
+    """ruleToc / tocUrl `text.more@href` yields a legal `/category/..` URL (sample-y): with a tocUrl rule only the
     pagination-plausibility check applies; with neither a tocUrl nor a chapterList rule the heuristics stay."""
     pages = {
         "/book/1": '<h1>书</h1><a class="more" href="/category/list">更多</a>',
@@ -474,22 +474,17 @@ def test_f_js_regex_on_serialised_elements_matches_like_the_52po_rule() -> None:
     assert vsp.evaluate_js(script, html, _runtime()) == "hit"
 
 
-# ----------------------------------------------------------------------------------------------- C / N profile gated
+# ----------------------------------------------------------------------------------------------- C / N
 
 SINA = json.dumps({"data": {"total_page": 3, "chapters": [{"t": "一"}, {"t": "二"}, {"t": "三"}]}}, ensure_ascii=False)
 
 
-def test_c_list_rule_with_trailing_put_runs_the_put_on_the_whole_content_in_112_only() -> None:
+def test_c_list_rule_with_trailing_put_runs_the_put_on_the_whole_content() -> None:
     rule = "data.chapters@put:{total_page:data.total_page}"
-    with vsp.app_profile_scope("1.1.2"):
-        runtime = _runtime()
-        items = vsp.evaluate_book_list(rule, SINA, runtime)
-        assert len(items) == 3 and json.loads(items[0]) == {"t": "一"}
-        assert runtime.variables.get("total_page") == "3"
-    with vsp.app_profile_scope("1.1.1"):
-        runtime = _runtime()
-        items = vsp.evaluate_book_list(rule, SINA, runtime)
-        assert len(items) == 1  # the App 1.1.1 behaviour (one bogus item) is unchanged
+    runtime = _runtime()
+    items = vsp.evaluate_book_list(rule, SINA, runtime)
+    assert len(items) == 3 and json.loads(items[0]) == {"t": "一"}
+    assert runtime.variables.get("total_page") == "3"
 
 
 def test_c_trailing_put_split_only_accepts_a_tail_of_puts() -> None:
@@ -501,28 +496,15 @@ def test_c_trailing_put_split_only_accepts_a_tail_of_puts() -> None:
     assert vsp.trailing_put_split("data.chapters") is None
 
 
-QQ = json.dumps({"code": 0, "data": {"bookList": [{"title": "甲"}, {"title": "乙"}]}}, ensure_ascii=False)
+PAYLOAD = json.dumps({"code": 0, "data": {"bookList": [{"title": "甲"}, {"title": "乙"}]}}, ensure_ascii=False)
 
 
-def test_n_leading_single_dot_json_path_is_a_deep_scan_in_112_only() -> None:
-    with vsp.app_profile_scope("1.1.2"):
-        assert len(vsp.evaluate_book_list(".bookList[*]", QQ, _runtime())) == 2
-        assert len(vsp.evaluate_book_list("..bookList[*]", QQ, _runtime())) == 2
-        assert len(vsp.evaluate_book_list("$.data.bookList[*]", QQ, _runtime())) == 2
-        deep = json.dumps({"bookList": [{"a": 1}], "x": {"bookList": [{"a": 2}, {"a": 3}]}})
-        assert len(vsp.evaluate_book_list(".bookList[*]", deep, _runtime())) == 3  # root level AND nested
-    with vsp.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_book_list(".bookList[*]", QQ, _runtime()) == []  # unchanged: root-level key only
-        assert len(vsp.evaluate_book_list("$.data.bookList[*]", QQ, _runtime())) == 2
-
-
-def test_profile_flags_c_and_n() -> None:
-    from validator import app_profiles
-
-    assert app_profiles.APP_PROFILES["1.1.1"].list_put_on_whole_content is False
-    assert app_profiles.APP_PROFILES["1.1.1"].json_leading_dot_deep_scan is False
-    assert app_profiles.APP_PROFILES["1.1.2"].list_put_on_whole_content is True
-    assert app_profiles.APP_PROFILES["1.1.2"].json_leading_dot_deep_scan is True
+def test_n_leading_single_dot_json_path_is_a_deep_scan() -> None:
+    assert len(vsp.evaluate_book_list(".bookList[*]", PAYLOAD, _runtime())) == 2
+    assert len(vsp.evaluate_book_list("..bookList[*]", PAYLOAD, _runtime())) == 2
+    assert len(vsp.evaluate_book_list("$.data.bookList[*]", PAYLOAD, _runtime())) == 2
+    deep = json.dumps({"bookList": [{"a": 1}], "x": {"bookList": [{"a": 2}, {"a": 3}]}})
+    assert len(vsp.evaluate_book_list(".bookList[*]", deep, _runtime())) == 3  # root level AND nested
 
 
 # ------------------------------------------------------- Q detail-field side effects / R lenient attribute value / S src

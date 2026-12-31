@@ -1,9 +1,9 @@
 """R155b: detail-error heuristic relaxed to Legado behaviour, volume-key fallback, REV follow-ups from R155 (offline).
 
-J    error-shaped JSON detail body fails only when nothing usable was extracted (App profile 1.1.2; 1.1.1 unchanged).
-V    toc JSON fallback for `isVolume` does not read the key `volume` (a volume number in many APIs; App profile 1.1.2).
+J    error-shaped JSON detail body fails only when nothing usable was extracted.
+V    toc JSON fallback for `isVolume` does not read the key `volume` (a volume number in many APIs).
 P2-3 Jsoup-style text escaping in element outerHtml (`&` `<` `>` U+00A0).
-P3-3 leading single `.` field rule on JSON: deep scan, with the `..` / `.[` / `.` / `.*` exclusions (App profile 1.1.2).
+P3-3 leading single `.` field rule on JSON: deep scan, with the `..` / `.[` / `.` / `.*` exclusions.
 P3-5 `http://host` vs `http://host/` is not a redirect.
 P3-8 `{{` template rules are not Legado element rules.
 P3-9 book-info `@put` evaluation order = Legado BookInfo order, each field once.
@@ -42,93 +42,76 @@ class Site:
         return page, url, 200
 
 
-def _fetch_info(monkeypatch, body: str, rule: dict[str, Any], version: str) -> tuple[bool, str, str, str]:
+def _fetch_info(monkeypatch, body: str, rule: dict[str, Any]) -> tuple[bool, str, str, str]:
     monkeypatch.setattr(vsp, "fetch_text", Site({"/book/1": body}))
     src = {"bookSourceName": "R155b J", "bookSourceUrl": BASE, "ruleBookInfo": rule}
-    with vsp.app_profile_scope(version):
-        return vsp.fetch_book_info(requests.Session(), src, _runtime(), f"{BASE}/book/1")
+    return vsp.fetch_book_info(requests.Session(), src, _runtime(), f"{BASE}/book/1")
 
 
 # ------------------------------------------------------------------------------------------------------------------- J
 
 
-def test_j_error_json_with_an_extracted_name_is_a_detail_in_112_and_still_an_error_in_111(monkeypatch) -> None:
+def test_j_error_json_with_an_extracted_name_is_a_detail(monkeypatch) -> None:
     body = json.dumps({"success": False, "name": "错误页上的名字", "msg": "denied"}, ensure_ascii=False)
-    ok, name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.name"}, "1.1.2")
+    ok, name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.name"})
     assert ok and name == "错误页上的名字" and error == ""
-    ok, _name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.name"}, "1.1.1")
-    assert not ok and error == "denied"
 
 
-def test_j_error_json_with_a_toc_url_distinct_from_the_book_url_is_a_detail_in_112(monkeypatch) -> None:
+def test_j_error_json_with_a_toc_url_distinct_from_the_book_url_is_a_detail(monkeypatch) -> None:
     body = json.dumps({"success": False, "toc": "/toc/1", "msg": "denied"})
     rule = {"name": "$.missing", "tocUrl": "$.toc"}
-    ok, _name, toc_url, error = _fetch_info(monkeypatch, body, rule, "1.1.2")
+    ok, _name, toc_url, error = _fetch_info(monkeypatch, body, rule)
     assert ok and toc_url == f"{BASE}/toc/1" and error == ""
-    ok, _name, _toc, error = _fetch_info(monkeypatch, body, rule, "1.1.1")
-    assert not ok and error == "denied"
 
 
-def test_j_error_json_with_nothing_extractable_still_fails_with_the_same_message_in_both_profiles(monkeypatch) -> None:
+def test_j_error_json_with_nothing_extractable_still_fails_with_the_same_message(monkeypatch) -> None:
     body = json.dumps({"success": False, "msg": "denied"})
-    for version in ("1.1.1", "1.1.2"):
-        ok, name, toc_url, error = _fetch_info(monkeypatch, body, {"name": "$.missing"}, version)
-        assert not ok and error == "denied", version
-        assert name == "" and toc_url == ""
-        ok, _name, _toc, error = _fetch_info(monkeypatch, json.dumps({"success": False}), {"name": "$.missing"}, version)
-        assert not ok and error == "detail api error", version
+    ok, name, toc_url, error = _fetch_info(monkeypatch, body, {"name": "$.missing"})
+    assert not ok and error == "denied"
+    assert name == "" and toc_url == ""
+    ok, _name, _toc, error = _fetch_info(monkeypatch, json.dumps({"success": False}), {"name": "$.missing"})
+    assert not ok and error == "detail api error"
 
 
 def test_j_toc_url_equal_to_the_book_url_is_not_usable_info(monkeypatch) -> None:
     body = json.dumps({"success": False, "toc": "/book/1", "msg": "denied"})
-    ok, _name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.missing", "tocUrl": "$.toc"}, "1.1.2")
+    ok, _name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.missing", "tocUrl": "$.toc"})
     assert not ok and error == "denied"
 
 
-def test_j_a_success_body_is_a_normal_detail_in_both_profiles(monkeypatch) -> None:
+def test_j_a_success_body_is_a_normal_detail(monkeypatch) -> None:
     body = json.dumps({"success": True, "name": "好书"}, ensure_ascii=False)
-    for version in ("1.1.1", "1.1.2"):
-        ok, name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.name"}, version)
-        assert ok and name == "好书" and error == "", version
+    ok, name, _toc, error = _fetch_info(monkeypatch, body, {"name": "$.name"})
+    assert ok and name == "好书" and error == ""
 
 
 # ------------------------------------------------------------------------------------------------------------------- V
 
 
-def _volume_toc(monkeypatch, item: dict[str, Any], version: str, extra_rule: dict[str, Any] | None = None) -> tuple:
+def _volume_toc(monkeypatch, item: dict[str, Any], extra_rule: dict[str, Any] | None = None) -> tuple:
     body = json.dumps({"data": [item]}, ensure_ascii=False)
     monkeypatch.setattr(vsp, "fetch_text", Site({"/toc": body}))
     toc_rule = {"chapterList": "$.data[*]", "chapterName": "$.title", "chapterUrl": "$.url"}
     toc_rule.update(extra_rule or {})
     src = {"bookSourceName": "R155b V", "bookSourceUrl": BASE, "ruleToc": toc_rule}
-    with vsp.app_profile_scope(version):
-        return vsp.resolve_toc_source(requests.Session(), src, vsp.make_runtime(src), f"{BASE}/book", f"{BASE}/toc")
+    return vsp.resolve_toc_source(requests.Session(), src, vsp.make_runtime(src), f"{BASE}/book", f"{BASE}/toc")
 
 
-def test_v_volume_number_key_is_not_a_volume_flag_in_112_only(monkeypatch) -> None:
+def test_v_volume_number_key_is_not_a_volume_flag(monkeypatch) -> None:
     item = {"title": "第一章", "url": "/c/1", "volume": "1"}
-    result = _volume_toc(monkeypatch, item, "1.1.2")
+    result = _volume_toc(monkeypatch, item)
     assert result[0] is True and result[3] == "第一章"
-    result = _volume_toc(monkeypatch, item, "1.1.1")
-    assert result[0] is False  # unchanged: every chapter looks like a volume, the TOC ends up empty
 
 
 def test_v_boolean_named_keys_still_mark_a_volume(monkeypatch) -> None:
     for key in ("isVolume", "is_volume", "isPart"):
-        result = _volume_toc(monkeypatch, {"title": "卷一", "url": "/c/1", key: True}, "1.1.2")
+        result = _volume_toc(monkeypatch, {"title": "卷一", "url": "#", key: True})
         assert result[0] is False, key
 
 
 def test_v_an_explicit_is_volume_rule_is_unaffected(monkeypatch) -> None:
-    result = _volume_toc(monkeypatch, {"title": "卷一", "url": "/c/1", "kind": 1}, "1.1.2", {"isVolume": "$.kind"})
+    result = _volume_toc(monkeypatch, {"title": "卷一", "url": "#", "kind": 1}, {"isVolume": "$.kind"})
     assert result[0] is False
-
-
-def test_profile_flags_j_and_v() -> None:
-    assert app_profiles.APP_PROFILES["1.1.1"].detail_error_json_requires_empty_info is False
-    assert app_profiles.APP_PROFILES["1.1.1"].toc_volume_key_excluded is False
-    assert app_profiles.APP_PROFILES["1.1.2"].detail_error_json_requires_empty_info is True
-    assert app_profiles.APP_PROFILES["1.1.2"].toc_volume_key_excluded is True
 
 
 # --------------------------------------------------------------------------------------------------------------- P2-3
@@ -158,19 +141,13 @@ def test_p23_inner_html_text_is_escaped_too() -> None:
 DEEP = json.dumps({"title": "X", "data": {"title": "Y", "list": [10, 20]}}, ensure_ascii=False)
 
 
-def test_p33_leading_single_dot_field_rule_deep_scans_json_in_112() -> None:
-    with vsp.app_profile_scope("1.1.2"):
-        values = vsp.evaluate_json_rule(".title", DEEP, _runtime())
-        assert values == ["X", "Y"]
-        # field exclusions keep their own meaning: `..x` deep scan, `.[` root array, `.*` direct children
-        assert vsp.evaluate_json_rule("..title", DEEP, _runtime()) == ["X", "Y"]
-        assert vsp.evaluate_json_rule(".[0]", "[5, 6]", _runtime()) == ["5"]
-        assert "X" in vsp.evaluate_json_rule(".*", DEEP, _runtime())
-
-
-def test_p33_111_keeps_its_current_field_behaviour() -> None:
-    with vsp.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_json_rule(".title", DEEP, _runtime()) == ["X", "Y"]
+def test_p33_leading_single_dot_field_rule_deep_scans_json() -> None:
+    values = vsp.evaluate_json_rule(".title", DEEP, _runtime())
+    assert values == ["X", "Y"]
+    # field exclusions keep their own meaning: `..x` deep scan, `.[` root array, `.*` direct children
+    assert vsp.evaluate_json_rule("..title", DEEP, _runtime()) == ["X", "Y"]
+    assert vsp.evaluate_json_rule(".[0]", "[5, 6]", _runtime()) == ["5"]
+    assert "X" in vsp.evaluate_json_rule(".*", DEEP, _runtime())
 
 
 # --------------------------------------------------------------------------------------------------------------- P3-5

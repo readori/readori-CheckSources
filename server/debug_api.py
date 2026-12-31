@@ -66,7 +66,7 @@ EVENT_PAGE_MAX = 1000
 MAX_EXPORT_ENTRIES = 100
 EXPORT_BODY_BYTES = 2 * 1024 * 1024  # same ceiling as the Cloudflare Worker's debug body limit
 ENVELOPE_BYTES = 64 * 1024  # request body = sources / bodies + a little JSON framing
-_STAGE_FLOW = {"pass": "pass", "needsInteraction": "needsInteraction", "timeout": "timeout"}
+_STAGE_FLOW = {"pass": "pass", "readable": "readable", "needsInteraction": "needsInteraction", "needsAppCheck": "needsAppCheck", "timeout": "timeout"}
 
 # Same rule as source_validator_server.redact (``author`` / ``authority`` are not secrets).
 _SENSITIVE_KEY_RE = re.compile(
@@ -163,7 +163,7 @@ class DebugRun:
     """One debug / validate / compare session (state is shared with the worker thread, so access is locked)."""
 
     def __init__(self, manager: "DebugManager", session_id: str, mode: str, source: dict[str, Any],
-                 original: dict[str, Any] | None, key: str, app_version: str, step: bool, timeout: int) -> None:
+                 original: dict[str, Any] | None, key: str, step: bool, timeout: int) -> None:
         settings = manager.settings
         self.manager = manager
         self.id = session_id
@@ -171,7 +171,6 @@ class DebugRun:
         self.source = source
         self.original = original
         self.key = key
-        self.app_version = app_version
         self.step = step
         self.timeout = timeout
         self.created = manager.now()
@@ -185,7 +184,6 @@ class DebugRun:
                 total_limit=settings.raw_total_bytes,
                 max_entries=settings.raw_max_entries,
             ),
-            app_version=app_version,
         )
         self._lock = threading.Lock()
         self.done = False
@@ -258,7 +256,7 @@ class DebugRun:
         expires = None if self.finished_at is None else _iso(self.finished_at + self.manager.settings.ttl_seconds)
         return {
             "sessionId": self.id, "mode": self.mode, "status": self.status(), "done": self.done,
-            "appVersion": self.app_version, "key": self.key, "step": self.step, "timeoutSeconds": self.timeout,
+            "key": self.key, "step": self.step, "timeoutSeconds": self.timeout,
             "eventCount": len(self.session.events), "rawCount": len(self.session.raw),
             "createdAt": _iso(self.created), "expiresAt": expires,
         }
@@ -269,7 +267,7 @@ class DebugRun:
         with self._lock:
             if self._suggestions is not None and self._suggestions[0] == fingerprint:
                 return self._suggestions[1]
-        items = fix_suggester.suggest(copy.deepcopy(source), self.session, app_version=self.app_version)
+        items = fix_suggester.suggest(copy.deepcopy(source), self.session)
         by_id = {item.id: item for item in items}
         with self._lock:
             self._suggestions = (fingerprint, by_id)
@@ -310,7 +308,7 @@ class DebugRun:
         timeout = self.timeout
         if self.mode == "debug":
             outcome = debug_engine.debug_source(
-                self.source, self.key, None, step=self.step, app_version=self.app_version, timeout=timeout,
+                self.source, self.key, None, step=self.step, timeout=timeout,
                 controller=self.controller, session=self.session,
             )
             verdict = outcome.verdict.get("verdict") if isinstance(outcome.verdict, dict) else None
@@ -318,7 +316,7 @@ class DebugRun:
             self.finish(outcome.status, ok=outcome.ok, verdict=verdict, result=result)
         elif self.mode == "validate":
             result = debug_engine.validate_one(
-                self.source, app_version=self.app_version, quick_timeout=min(8, timeout), source_timeout=timeout,
+                self.source, quick_timeout=min(8, timeout), source_timeout=-1,  # the App's own limit
                 rounds=1, trace=self.session,
             )
             self.session.closing = True
@@ -343,25 +341,26 @@ class DebugRun:
 
         with debug_trace.tracing(sink):
             comparison = debug_engine.compare_sources(
-                self.original or self.source, self.source, app_version=self.app_version,
-                quick_timeout=min(8, timeout), source_timeout=timeout, rounds=1,
+                self.original or self.source, self.source,
+                quick_timeout=min(8, timeout), source_timeout=-1, rounds=1,
             )
             self.session.closing = True
             after = comparison["after"]
             debug_trace.set_stage("")
             summary = {
-                "scope": "validation", "ok": bool(after.get("passed")), "version": self.app_version,
+                "scope": "validation", "ok": bool(after.get("passed")), "verdict": after.get("verdict"),
                 "verdictZh": after.get("verdictZh"), "failureReason": after.get("failureReason"),
                 "failureGroupZh": after.get("failureGroupZh"),
             }
-            debug_trace.emit("verdict", state=1000 if after.get("passed") else -1,
+            debug_trace.emit("verdict", state=1000 if after.get("passed") or after.get("verdict") == "readable" else -1,
                              value=f"对比完成：{comparison['before'].get('verdictZh')} → {after.get('verdictZh')}",
                              data=summary)
         slim = {
             "before": _slim_validation(comparison["before"]), "after": _slim_validation(after),
             "rows": comparison["rows"], "elapsedMs": comparison["elapsedMs"], "changed": comparison["changed"],
         }
-        self.finish("pass" if after.get("passed") else "fail", ok=bool(after.get("passed")),
+        self.finish(_STAGE_FLOW["readable"] if after.get("verdict") == "readable" else "pass" if after.get("passed") else "fail",
+                    ok=bool(after.get("passed")),
                     verdict=str(after.get("verdict") or ""), result=self.manager.redact(_jsonable(slim)))
 
 
@@ -408,7 +407,7 @@ class DebugManager:
             if run.done and run.finished_at is not None and run.finished_at + ttl <= now:
                 del self._runs[session_id]
 
-    def create(self, mode: str, source: dict[str, Any], original: dict[str, Any] | None, key: str, app_version: str,
+    def create(self, mode: str, source: dict[str, Any], original: dict[str, Any] | None, key: str,
                step: bool, timeout: int) -> DebugRun:
         with self._lock:
             self._purge_locked()
@@ -420,7 +419,7 @@ class DebugManager:
             if len(self._runs) >= self.settings.retain or self._closed or self._active >= self.settings.sessions:
                 raise DebugBusy()
             self._active += 1
-            run = DebugRun(self, secrets.token_urlsafe(16), mode, source, original, key, app_version, step, timeout)
+            run = DebugRun(self, secrets.token_urlsafe(16), mode, source, original, key, step, timeout)
             self._runs[run.id] = run
         try:
             run.future = self._pool.submit(run.run)
@@ -555,16 +554,6 @@ def _int_field(payload: dict[str, Any], name: str, default: int, minimum: int, m
     return number
 
 
-def _app_version(payload: dict[str, Any], default: str | None = None) -> str:
-    value = payload.get("appVersion", payload.get("app_version"))
-    if value in (None, ""):
-        return default or app_profiles.DEFAULT_APP_VERSION
-    version = str(value).strip()
-    if version not in app_profiles.SUPPORTED_APP_VERSIONS:
-        raise _bad(f"unsupported appVersion: {version}")
-    return version
-
-
 def _frame(name: str, payload: Any, event_id: int | None = None) -> str:
     lines = []
     if event_id is not None:
@@ -647,10 +636,9 @@ def register_debug_routes(app: Any, settings: Any, authorize: Callable[..., None
         if not isinstance(step, bool):
             raise _bad("step must be a boolean")
         timeout = _int_field(payload, "timeoutSeconds", cfg.timeout_default, 5, cfg.timeout_max)
-        version = _app_version(payload)
         try:
             run = manager.create(mode, copy.deepcopy(source), copy.deepcopy(original) if original else None,
-                                 key.strip() if mode == "debug" else "", version, bool(step and mode == "debug"), timeout)
+                                 key.strip() if mode == "debug" else "", bool(step and mode == "debug"), timeout)
         except DebugBusy:
             return busy()
         return {"sessionId": run.id, "mode": run.mode, "status": "running", "expiresAt": manager.expires_hint(timeout)}
@@ -782,7 +770,6 @@ def register_debug_routes(app: Any, settings: Any, authorize: Callable[..., None
         source = _source_of(payload, "source", cfg)
         assert source is not None
         online = bool(payload.get("online", False))
-        version = _app_version(payload, run.app_version)
         if not run.done:
             raise HTTPException(status_code=409, detail="session is still running")
         by_id = await manager.run_light(lambda: run.suggestions_for(source), cfg.suggest_timeout)
@@ -791,7 +778,7 @@ def register_debug_routes(app: Any, settings: Any, authorize: Callable[..., None
             raise HTTPException(status_code=404, detail="suggestion not found for this source")
 
         def work() -> Any:
-            return fix_suggester.preview(copy.deepcopy(source), suggestion, run.session, online=online, app_version=version)
+            return fix_suggester.preview(copy.deepcopy(source), suggestion, run.session, online=online)
 
         try:
             if online and suggestion.preview_kind == "online":
@@ -826,7 +813,6 @@ def register_debug_routes(app: Any, settings: Any, authorize: Callable[..., None
             raise _bad("baseUrl must be a string")
         session_id = payload.get("sessionId")
         run = need_run(str(session_id)) if session_id else None
-        version = _app_version(payload, run.app_version if run else None)
         raw_id = payload.get("rawId")
         if body is None and run is None:
             raise _bad("either body or sessionId is required")
@@ -842,14 +828,14 @@ def register_debug_routes(app: Any, settings: Any, authorize: Callable[..., None
                 return rule_tester.test_rule(
                     source, field_path, body=body,
                     base_url=base_url or str(source.get("bookSourceUrl") or ""), rule=rule, item_index=item_index,
-                    app_version=version, variables=variables, offline=True)
+                    variables=variables, offline=True)
             if entry is not None:
                 result = rule_tester.test_rule(
                     source, field_path, body=entry.body or "", base_url=base_url or entry.final_url or entry.url,
-                    rule=rule, item_index=item_index, app_version=version, variables=variables, offline=True)
+                    rule=rule, item_index=item_index, variables=variables, offline=True)
             else:
                 result = rule_tester.test_rule_on_session(
-                    source, run.session, field_path, rule=rule, item_index=item_index, app_version=version, online=False)
+                    source, run.session, field_path, rule=rule, item_index=item_index, online=False)
             return result
 
         result = await manager.run_light(work, cfg.rule_test_timeout)
@@ -901,14 +887,15 @@ def register_debug_routes(app: Any, settings: Any, authorize: Callable[..., None
         only_changed = bool(payload.get("onlyChanged", False))
         only_passed = bool(payload.get("onlyPassed", False))
         keep_source_url = bool(payload.get("keepSourceUrl", False))
-        version = _app_version(payload)
+        include_readable = payload.get("includeReadable") is not False
 
         def work() -> Any:
             now = datetime.now(source_edit.la_zone() or timezone.utc)
             kept = [entry for entry in entries
-                    if source_edit.export_sources([entry], only_changed=only_changed, only_passed=only_passed)]
+                    if source_edit.export_sources([entry], only_changed=only_changed, only_passed=only_passed,
+                                                  include_readable=include_readable)]
             sources = source_edit.export_sources(kept, keep_source_url=keep_source_url, stamp=True, now=now)
-            report = source_edit.build_fix_report(kept, app_version=version, now=now, keep_source_url=keep_source_url)
+            report = source_edit.build_fix_report(kept, now=now, keep_source_url=keep_source_url)
             return {"sources": sources, "fixReport": report, "count": len(sources)}
 
         return _jsonable(await manager.run_light(work, cfg.rule_test_timeout * 3))

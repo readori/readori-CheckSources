@@ -57,21 +57,16 @@ BODY_OVERHEAD_BYTES = 1024 * 1024
 
 
 LOG = logging.getLogger("readori.validator.server")
+# One group (the variants of one site) may not hold a worker for longer than this, however many variants an upload contains.
+MAX_GROUP_VARIANTS = 4
+MAX_GROUP_SECONDS = 180.0
+
 # ``auth`` must not match book metadata such as ``author`` / ``authors`` / ``authority``.
 SENSITIVE_KEY_RE = re.compile(
     r"(?:cookie|token|password|passwd|secret|api[-_]?key|authorization|auth(?!or)(?!ority)|credential|session)",
     re.I,
 )
 NET_GUARD_CACHE_SECONDS = 300.0
-
-
-def _safe_count(value: Any) -> int:
-    """Read numeric pipeline metrics without letting malformed JSON kill a job."""
-
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return 0
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -165,16 +160,7 @@ def source_rule_fingerprint(source: dict[str, Any]) -> str:
 def source_domain(source: dict[str, Any]) -> str:
     """Return a stable host bucket for the per-domain limiter."""
 
-    candidates = [str(source.get("bookSourceUrl") or ""), str(source.get("searchUrl") or ""), str(source.get("exploreUrl") or "")]
-    for raw in candidates:
-        for match in re.finditer(r"https?://[^\s'\"<>`{},]+", raw, re.I):
-            try:
-                host = (urlparse(match.group(0)).hostname or "").lower()
-            except Exception:
-                host = ""
-            if host:
-                return host
-    return "unknown"
+    return core.source_domain(source)
 
 
 def source_hosts(source: dict[str, Any], limit: int = 8) -> list[str]:
@@ -234,30 +220,6 @@ def redact(value: Any, key: str = "") -> Any:
     if isinstance(value, list):
         return [redact(item, key) for item in value]
     return value
-
-
-def detail_is_device_compatible(source: dict[str, Any], detail: dict[str, Any], record: dict[str, Any] | None) -> tuple[bool, str]:
-    """Reject common false positives before writing the App-ready output."""
-
-    stages = detail.get("stages") if isinstance(detail, dict) else None
-    if not isinstance(stages, dict) or not all(bool(stages.get(name)) for name in ("search", "detail", "toc", "content")):
-        return False, "device gate: incomplete search/detail/toc/content chain"
-    if not str(detail.get("detailBookName") or "").strip():
-        return False, "device gate: empty detail book name"
-    if _safe_count(detail.get("tocUniqueChapterCount")) < 1:
-        return False, "device gate: empty chapter list"
-    if _safe_count(detail.get("contentPreviewChars")) < 20:
-        return False, "device gate: content preview is too short"
-    if record is None:
-        return False, "device gate: missing selected source"
-    if core.source_requires_interactive_verification(source):
-        return False, "device gate: interactive browser verification required"
-    if core.is_browser_deferred_content_source(source):
-        return False, "device gate: content is deferred to WebView"
-    sample_url = str(detail.get("sampleBookUrl") or "")
-    if sample_url and core.is_likely_search_or_explore_landing_url(sample_url, core.make_runtime(source), reject_search_endpoint=True):
-        return False, "device gate: sample URL is still a landing/search page"
-    return True, ""
 
 
 class JobStore:
@@ -578,20 +540,16 @@ class ValidationService:
         config["workers"] = max(1, min(self.settings.max_workers, int(config.get("workers") or min(12, self.settings.max_workers))))
         config["domain_concurrency"] = max(1, min(8, int(config.get("domain_concurrency") or self.settings.default_domain_concurrency)))
         config["quick_timeout"] = max(0.0, min(60.0, float(config.get("quick_timeout") or 8.0)))
-        config["source_timeout"] = max(0.0, min(180.0, float(config.get("source_timeout") or 30.0)))
-        config["rounds"] = max(1, min(5, int(config.get("rounds") or 2)))
-        config["min_pass_rounds"] = max(1, min(config["rounds"], int(config.get("min_pass_rounds") or config["rounds"])))
+        config["source_timeout"] = max(0.0, min(180.0, float(config.get("source_timeout") or 45.0)))
         config["idle_timeout"] = max(0.0, min(900.0, float(config.get("idle_timeout") or 180.0)))
         config["max_retries"] = max(0, min(3, int(config.get("max_retries") or 1)))
-        config["profile"] = "device" if str(config.get("profile") or "device").lower() != "legacy" else "legacy"
-        # R143: which App version the verdicts follow.  Jobs stored before this key existed (or with an unknown
-        # value) fall back to the default public version; `both` is not supported here - submit two jobs to compare.
-        requested_app_version = str(config.get("app_version") or "").strip()
-        config["app_version"] = (
-            requested_app_version
-            if requested_app_version in app_profiles.SUPPORTED_APP_VERSIONS
-            else app_profiles.DEFAULT_APP_VERSION
-        )
+        config.pop("app_version", None)  # jobs stored by an older version may name one: there is only one set of rules now
+        config.pop("profile", None)
+        config["rounds"] = max(1, min(5, int(config.get("rounds") or 1)))
+        config["min_pass_rounds"] = max(1, min(config["rounds"], int(config.get("min_pass_rounds") or config["rounds"])))
+        if config["source_timeout"] > 0:
+            # R334: never stricter than the App, which rechecks a timed-out source with 45 s before it says 校验超时.
+            config["source_timeout"] = max(config["source_timeout"], float(app_profiles.APP_RECHECK_TIMEOUT_SECONDS))
         if self.settings.amd_micro:
             # Oracle VM.Standard.E2.1.Micro has 1 GB RAM and a fraction of a
             # vCPU.  Enforce a safe profile even when a remote client sends
@@ -666,6 +624,8 @@ class ValidationService:
             candidates = []
         if not isinstance(candidates, list):
             candidates = []
+        skipped = max(0, len(candidates) - MAX_GROUP_VARIANTS)
+        candidates = candidates[:MAX_GROUP_VARIANTS]  # best score first
         selected = row.get("source_json")
         try:
             source = json.loads(str(selected or "{}"))
@@ -687,8 +647,13 @@ class ValidationService:
                 if self.store.is_cancel_requested(str(row["job_id"])):
                     return StageResult(False, None, {"pipelineStage": stage, "failureReason": "cancelled"}, "cancel requested")
                 try:
-                    core.begin_source_validation_deadline(timeout)
+                    limit = timeout
+                    if stage != "quick-scan" and timeout > 0:
+                        limit = min(app_profiles.group_timeout_seconds(timeout, candidates or [source]), MAX_GROUP_SECONDS)
+                    core.begin_source_validation_deadline(limit)
                     last = handler(source, candidates)
+                    if not last.passed:
+                        core.mark_cut_by_deadline(last.detail, stage)
                 except core.SourceValidationDeadlineExceeded as exc:
                     last = StageResult(False, None, {"pipelineStage": stage, "failureReason": f"{stage} timeout"}, str(exc))
                 except Exception as exc:
@@ -698,6 +663,8 @@ class ValidationService:
                 if last.passed or attempt >= retries or not self._retryable(last):
                     break
                 time.sleep(min(0.25 * (2**attempt), 1.0))
+            if skipped and not last.passed:
+                last.detail["variantsSkipped"] = skipped
             return last
 
     def _parallel_stage(
@@ -729,8 +696,8 @@ class ValidationService:
                     row = next(iterator)
                 except StopIteration:
                     return
-                # Worker threads do not inherit contextvars; give each submission its own copy so the App profile
-                # selected for this job (R143) applies inside the stage handlers.
+                # Worker threads do not inherit contextvars; give each submission its own copy so the network
+                # policy of this job (R145b) applies inside the stage handlers.
                 future = executor.submit(
                     contextvars.copy_context().run,
                     self._execute_item,
@@ -777,21 +744,10 @@ class ValidationService:
         # R145b: the engine's outbound requests refuse private / loopback / link-local targets (every redirect hop,
         # connection pinned to a validated address) unless the operator opted out with
         # READORI_VALIDATOR_ALLOW_PRIVATE_NETWORK=1. The scope is copied into the stage worker threads.
-        with core.network_policy_scope(self.settings.allow_private_network), app_profiles.app_profile_scope(
-            self._load_config(job)["app_version"]
-        ):
-            self._run_job_in_profile(job_id)
+        with core.network_policy_scope(self.settings.allow_private_network):
+            self._run_job_stages(job_id)
 
-    def _stage_failure_verdict(self, config: dict[str, Any], row: dict[str, Any], result: StageResult) -> str:
-        try:
-            source = json.loads(str(row.get("source_json") or "{}"))
-        except json.JSONDecodeError:
-            source = {}
-        return app_profiles.app_verdict(
-            result.detail, result.passed, config["app_version"], src=source if isinstance(source, dict) else None
-        )
-
-    def _run_job_in_profile(self, job_id: str) -> None:
+    def _run_job_stages(self, job_id: str) -> None:
         job = self.store.job(job_id)
         if not job:
             return
@@ -816,9 +772,11 @@ class ValidationService:
 
         def save_quick(row: dict[str, Any], result: StageResult) -> None:
             safe_detail = redact(result.detail)
-            safe_detail["appVersion"] = config["app_version"]
+            settled: dict[str, Any] = {}
             if not result.passed:
-                safe_detail["appVerdict"] = self._stage_failure_verdict(config, row, result)
+                safe_detail["appVerdict"] = app_profiles.app_verdict(result.detail, result.passed)
+                if core.quick_scan_is_final(result.detail):
+                    settled["full_status"] = "failed"  # R334: a certain failure is not checked a second time
             self.store.update_source(
                 job_id,
                 str(row["source_key"]),
@@ -826,6 +784,7 @@ class ValidationService:
                 quick_json=json_dumps(safe_detail),
                 last_error=str(result.error or result.detail.get("failureReason") or ""),
                 attempts=int(row.get("attempts") or 0) + 1,
+                **settled,
             )
             if result.passed and isinstance(result.payload, dict):
                 quick_seeds[str(row["source_key"])] = result.payload
@@ -844,25 +803,23 @@ class ValidationService:
             key = canonical_source_key(source)
             seed = quick_seeds.get(key)
             _, record, detail = core.validate_group(str(source.get("bookSourceUrl") or ""), variants or [source], quick_seed=seed)
-            if record is not None and config["profile"] == "device":
-                compatible, reason = detail_is_device_compatible(source, detail, record)
-                if not compatible:
-                    detail = dict(detail)
-                    detail["failureReason"] = reason
-                    return StageResult(False, None, detail, reason)
             return StageResult(record is not None, record, detail, str(detail.get("error") or detail.get("failureReason") or ""))
 
         def save_full(row: dict[str, Any], result: StageResult) -> None:
             extra: dict[str, Any] = {}
-            if not result.passed:
+            verdict = app_profiles.app_verdict(result.detail, result.passed)
+            if result.passed:
+                extra["quick_status"] = "passed"  # a slow or failed quick scan does not count against a full pass
+            if verdict != "pass":
                 # No schema change: keep the App verdict of a full-chain failure next to the quick-scan detail.
                 try:
                     stored = json.loads(str(row.get("quick_json") or "{}"))
                 except json.JSONDecodeError:
                     stored = {}
                 if isinstance(stored, dict):
-                    stored["appVersion"] = config["app_version"]
-                    stored["appVerdict"] = self._stage_failure_verdict(config, row, result)
+                    stored["appVerdict"] = verdict
+                    if verdict == "readable":  # R339: can be read, only the discovery is broken; it counts as usable
+                        stored["discoveryFailure"] = redact(result.detail.get("discoveryFailure"))
                     stored["appVerdictStage"] = "full-validation"
                     extra["quick_json"] = json_dumps(stored)
             self.store.update_source(
@@ -877,7 +834,12 @@ class ValidationService:
                 **extra,
             )
 
-        full_rows = [row for row in rows if str(row.get("quick_status")) == "passed" and str(row.get("full_status")) == "pending"]
+        # R334: what the quick scan did not settle, the sources that answered first (stable sort).
+        full_rows = [
+            row for row in rows
+            if str(row.get("full_status")) == "pending"
+        ]
+        full_rows.sort(key=lambda row: str(row.get("quick_status")) != "passed")
         if full_rows:
             self.store.update_job(job_id, stage="full-validation")
             if not self._parallel_stage(job_id, "full-validation", full_rows, config, full_handler, save_full, 0.35, 0.45, config["source_timeout"]):
@@ -897,12 +859,6 @@ class ValidationService:
 
             def stability_handler(source: dict[str, Any], variants: list[dict[str, Any]]) -> StageResult:
                 _, record, detail = core.validate_group(str(source.get("bookSourceUrl") or ""), variants or [source])
-                if record is not None and config["profile"] == "device":
-                    compatible, reason = detail_is_device_compatible(source, detail, record)
-                    if not compatible:
-                        detail = dict(detail)
-                        detail["failureReason"] = reason
-                        return StageResult(False, None, detail, reason)
                 return StageResult(record is not None, record, detail, str(detail.get("error") or detail.get("failureReason") or ""))
 
             def save_stability(row: dict[str, Any], result: StageResult) -> None:
@@ -929,7 +885,7 @@ class ValidationService:
         passed = self.store.finalize_sources(job_id, int(config["rounds"]), int(config["min_pass_rounds"]))
         total = len(rows)
         self.store.update_job(job_id, status="completed", stage="completed", completed_count=total, passed_count=passed, progress=1.0, error="", cancel_requested=0)
-        self.store.event(job_id, "info", "completed", f"validation completed: {passed}/{total} device-ready sources (App {config['app_version']})", {"passed": passed, "total": total, "app_version": config["app_version"]})
+        self.store.event(job_id, "info", "completed", f"validation completed: {passed}/{total} usable sources (App {app_profiles.APP_VERSION})", {"passed": passed, "total": total})
 
     def resume(self, job_id: str) -> bool:
         job = self.store.job(job_id)
@@ -949,7 +905,7 @@ class ValidationService:
             self.store.event(job_id, "info", "cancelling", "cancellation requested; in-flight requests finish at their bounded timeout")
         return changed
 
-    def result(self, job_id: str) -> list[dict[str, Any]]:
+    def result(self, job_id: str, include_readable: bool = True) -> list[dict[str, Any]]:
         entries: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = []
         # ``JobStore.sources`` intentionally caps one API page at 1000 rows;
         # result downloads must still include all passed sources in a 1000+
@@ -973,6 +929,8 @@ class ValidationService:
         output, _ = core.aggregate_validated_sources(entries)
         for source in output:
             source.pop("__readoriValidation", None)
+        if not include_readable:
+            output = [source for source in output if source.get("customTag") != app_profiles.READABLE_TAG]
         return output
 
 
@@ -981,14 +939,12 @@ if BaseModel is not None:
         workers: int = Field(default=0, ge=0, le=64)
         domain_concurrency: int = Field(default=2, ge=1, le=8)
         quick_timeout: float = Field(default=8.0, ge=0, le=60)
-        source_timeout: float = Field(default=30.0, ge=0, le=180)
-        rounds: int = Field(default=2, ge=1, le=5)
-        min_pass_rounds: int = Field(default=2, ge=1, le=5)
+        source_timeout: float = Field(default=45.0, ge=0, le=180)
+        rounds: int = Field(default=0, ge=0, le=5)  # 0: one round, like the App
+        min_pass_rounds: int = Field(default=0, ge=0, le=5)  # 0: all rounds
         idle_timeout: float = Field(default=180.0, ge=0, le=900)
         max_retries: int = Field(default=1, ge=0, le=3)
-        profile: str = Field(default="device", pattern="^(device|legacy)$")
-        # R143: App version the verdicts follow (1.1.1 = current public build).  `profile` above is device|legacy.
-        app_version: str = Field(default=app_profiles.DEFAULT_APP_VERSION, pattern=r"^1\.1\.[12]$")
+        # `app_version` and `profile` of older clients are accepted and ignored (unknown keys are dropped).
 
 
     class CreateJobModel(BaseModel):
@@ -1193,14 +1149,15 @@ def create_app(settings: ServerSettings | None = None) -> Any:
         return {"items": service.store.events(job_id, after_id, limit)}
 
     @app.get("/v1/jobs/{job_id}/result", dependencies=[Depends(authorize)])
-    def get_result(job_id: str) -> Any:
+    def get_result(job_id: str, include_readable: bool = Query(True)) -> Any:
         job = service.store.job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="job not found")
         if job.get("status") != "completed":
             raise HTTPException(status_code=409, detail="job is not completed")
-        sources = service.result(job_id)
-        return {"jobId": job_id, "sourceCount": len(sources), "sourceGroupCount": job["passed_count"], "sources": sources}
+        sources = service.result(job_id, include_readable)
+        readable = sum(source.get("customTag") == app_profiles.READABLE_TAG for source in sources)
+        return {"jobId": job_id, "sourceCount": len(sources), "readableCount": readable, "sourceGroupCount": job["passed_count"], "sources": sources}
 
     @app.post("/v1/jobs/{job_id}/cancel", dependencies=[Depends(authorize)])
     def cancel_job(job_id: str) -> Any:

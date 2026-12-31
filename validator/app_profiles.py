@@ -1,22 +1,10 @@
-"""Readori App 版本档案（R143）。
+"""Readori App 的判定规则里与引擎无关的部分：版本号、时限、结论、字段解码和 CryptoJS。
 
-验证器要回答的问题是「这条书源在某个 App 版本里能不能用」。App 1.1.1（当前公开版）与 1.1.2（下一版）
-在四个地方行为不同，这些差异集中在本模块，由 `contextvars` 保存当前档案：
-
-* A1 `@js:` searchUrl 的字面量捷径（1.1.1 会请求第一个 http(s) 字面量并丢弃脚本）；
-* A2 String 字段为 JSON 数组 / 对象（1.1.1 整个字段丢弃，1.1.2 存成紧凑 JSON 文本）；
-* A3 CryptoJS（1.1.1 无条件安装一个会遮挡书源自带库的假对象，1.1.2 按需安装 crypto-js 4.1 兼容实现）；
-* A4 批量验证里被拦下的登录 / 验证交互（1.1.1 记失效，1.1.2 记「需要登录/验证」）；
-* A5 列表规则尾部 `@put:{…}`（R155 C：1.1.1 把整条规则当一条普通规则，得到一个条目；1.1.2 先对整份内容执行 put，
-  再把去掉 put 的基础规则当列表求值，对应 Legado AnalyzeRule.getElements 的 putRule）；
-* A6 以单个 `.` 开头、不以 `$` / `@` 开头的 JSON 路径（R155 N：1.1.1 去掉前导点在根上求值；1.1.2 与 Jayway 一致，
-  补成 `$..`，即深度扫描）。
+验证器要回答的问题是「这条书源在 App 里能不能用」，所以只有一套规则：当前的 App（R334）。
+App 换版本时，先对照 App 的改动更新规则和 tests/test_app_parity.py，再改下面的 `APP_VERSION`，别处不用改。
 
 本模块只有纯函数和常量，不联网、不读文件；`cryptography` 只在原生桥里按需导入。
-两段 CryptoJS 脚本由 R143 的提取脚本从 App 源码原样生成，不能手改：
-  * APP_111_CRYPTOJS_POLYFILL  取自 `git show 2a2239e:Readori/Core/Engine/JSEngine.swift` 的 `cryptoJSPolyfill`
-    （去掉 Swift 多行字符串的 4 格缩进）；
-  * APP_112_CRYPTOJS_BUILTIN   取自 `Readori/Core/Engine/JSEngineCryptoJS.swift` 的 `builtinSource`。
+`APP_CRYPTOJS_BUILTIN` 由提取脚本从 `Readori/Core/Engine/JSEngineCryptoJS.swift` 的 `builtinSource` 原样生成，不能手改。
 """
 from __future__ import annotations
 
@@ -25,239 +13,818 @@ import contextvars
 import copy
 import hashlib
 import hmac
+import html as html_module
 import json
 import re
-import unicodedata
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Callable, Iterator
-from zoneinfo import ZoneInfo
-from zoneinfo import ZoneInfoNotFoundError
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
-SUPPORTED_APP_VERSIONS: tuple[str, ...] = ("1.1.1", "1.1.2")
-DEFAULT_APP_VERSION = "1.1.1"  # 用户决定：当前公开版为默认；1.1.2 正式上架当天再改
+from lxml import etree, html as lxml_html
 
-VALIDATION_TIMEZONE_KEY = "America/Los_Angeles"
+APP_VERSION = "1.1.7"  # 当前 App 的版本号，全部界面、报告和提示都从这里取
+APP_RULES_TEXT = f"按最新版 App（{APP_VERSION}）判定"
+APP_VERSION_OPTION_NOTICE = f"--app-version 已取消，统一{APP_RULES_TEXT}，这个参数不起作用。"
 
 # R143 S3：App 的 searchValidationTier / healthStatus 只认含「完整验证通过」的标签。
 VALIDATED_PASS_TAG = "✅ 完整验证通过（书籍+详情+目录+正文）"
-# R143 S2：1.1.2 专属通过源在 MMDD 后追加的分组（不含「失效」，不影响健康判定）。
-APP_112_ONLY_GROUP_TOKEN = "需1.1.2"
+# R339 (BookSource.readableDiscoveryFailedTag): the search book can be read to its text, only the discovery is broken. Not a failure.
+READABLE_TAG = "⚠️ 可以阅读，发现失效"
+DISCOVERY_FAILURE_GROUPS = ("发现失效", "发现目录失效", "发现正文失效")
+READABLE_ZH = "可以阅读，发现失效"
+SLOW_SITE_HINT = "可能只是网站慢，建议单独再验证"
+
+# R334：电脑端给不出与 App 相同结论的原因（写进 detail["appOnlyReasons"]，结论为「需在 App 确认」，不计入通过）。
+APP_ONLY_WEBVIEW = "webView"  # 规则走 WebView 渲染 / webJs：电脑只拿得到未渲染的源码
+APP_ONLY_TLS_CHAIN = "tlsChain"  # 服务器没有给全证书链：iOS 会自动补全中间证书，电脑端不会
+APP_ONLY_BLOCKED = "blocked"  # 网站拒绝或要求验证（403 / 429 / 人机验证页）：对电脑和对手机的答复可能不同
+APP_ONLY_BLANK_RULE = "blankRule"  # 有入口但没写书籍列表规则：App 会按常见结构猜，电脑端不猜
+APP_ONLY_LARGE_PAGE = "largePage"  # 网页超过 APP_CHECK_RESPONSE_LIMIT：App 校验时放弃（网站失效），阅读时没有这个限制
+APP_ONLY_LONG_HTML = "longHtml"  # HTML 超过 APP_CHECK_MARKUP_INPUT_LIMIT：App 校验时规则只看前一段，阅读时看全文
+APP_ONLY_LONG_REGEX = "longRegex"  # 正则的输入（或正则本身）超过 App 校验的上限：只看前一段，或整条跳过
+APP_ONLY_REGEX_SYNTAX = "regexSyntax"  # 正则用了 iPhone 认得、电脑端没有对应写法的语法（icu_regex.NotJudged）
+APP_ONLY_LATE_RECHECK = "lateRecheck"  # 超时后第二次检查才通过，而 App 的超时复查排不到它（APP_RECHECK_MAX_SOURCES / APP_RECHECK_BUDGET_SECONDS）
+APP_ONLY_NO_ENTRY = "noEntry"  # 没有搜索也没有发现入口：App 没有可查的步骤，记为通过，但实际搜不到书
+APP_ONLY_REASON_ZH: dict[str, str] = {
+    APP_ONLY_WEBVIEW: "规则要用网页渲染，电脑端拿不到渲染后的页面",
+    APP_ONLY_TLS_CHAIN: "网站没有给全证书链，iPhone 会自动补全，电脑端不会",
+    APP_ONLY_BLANK_RULE: "没有写书籍列表规则，App 会按常见网页结构去猜，电脑端不猜",
+    APP_ONLY_BLOCKED: "网站拒绝了电脑端的访问或要求验证，手机上的结果可能不同",
+    APP_ONLY_LARGE_PAGE: "网页超过 2 MB，App 校验会报网站失效，阅读不受影响",
+    APP_ONLY_LONG_HTML: "网页超过 512K 字符，App 校验时规则只看前面这一段，结果可能不同，阅读不受影响",
+    APP_ONLY_LONG_REGEX: "正则要处理的内容太长，App 校验时只看前 96K 字符（复杂的正则超过 12K 就跳过），结果可能不同，阅读不受影响",
+    APP_ONLY_REGEX_SYNTAX: "规则里有一条正则用了电脑端没有的写法，电脑无法判断",
+    APP_ONLY_LATE_RECHECK: "第一次检查超时，复查才通过；一批里超时的太多，App 只复查前 60 个、共 180 秒，可能仍显示超时，在 App 里单独校验它可以通过",
+    APP_ONLY_NO_ENTRY: "没有搜索和发现入口，App 不会报错，但也搜不到、逛不了书",
+}
+NEEDS_APP_CHECK_REASON = "needs app check"
 
 APP_IMPORT_REJECTED_REASON = "app import rejects source"
-INTERACTIVE_VERIFICATION_REASON = "interactive verification required"
 
 GSON_MAX_DEPTH = 64  # BookSource.swift LegadoGsonJSONText.maxDepth
 
 
-@dataclass(frozen=True)
-class AppProfile:
-    version: str
-    search_url_js_literal_shortcut: bool  # A1
-    string_container_mode: str  # A2: "drop" | "gson-text"
-    cryptojs_mode: str  # A3: "legacy-global" | "on-demand-builtin"
-    interaction_verdict: str  # A4: "invalid" | "needsInteraction"
-    list_put_on_whole_content: bool = False  # A5 (R155 C): list rule `base@put:{…}` runs the put on the whole content
-    json_leading_dot_deep_scan: bool = False  # A6 (R155 N): `.key[*]` is `$..key[*]` (Jayway), not a root-level key
-    # A7 (R155b J): an error-shaped JSON detail body fails the detail stage only when the rules / fallbacks extracted
-    # neither a book name nor a tocUrl distinct from the book URL (Legado BookInfo never rejects a body); 1.1.1 fails it
-    # before any field rule runs.
-    detail_error_json_requires_empty_info: bool = False
-    # A8 (R155b): the toc JSON fallback for `isVolume` no longer reads the key `volume` (a volume NUMBER in many APIs).
-    toc_volume_key_excluded: bool = False
-    # A9 (R156 E1, mirrors the Swift engine package): rule-engine parity gaps closed in 1.1.2 only.
-    # A: the `.txt` bookUrl single-chapter shortcut applies only when the toc chapterList rule is empty
-    #    (BookSourceEngine.swift getChapterList; Legado BookChapterList always evaluates ruleToc).
-    txt_shortcut_only_without_toc_rule: bool = False
-    # D: a JSON / CSS segment that matches nothing still runs the following JS segments with an empty input
-    #    (Legado AnalyzeRule.getString / getStringList loop only `continue`s on a null result).
-    json_miss_runs_following_js: bool = False
-    # J: search / explore list item fields are evaluated in Legado BookList.getSearchItem order
-    #    (name, author, kind, wordCount, lastChapter, intro, coverUrl, bookUrl last, BookList.kt:220-281).
-    list_item_legado_field_order: bool = False
-    # G: `java.getElement` returns the whole element list outside JSON mode (Legado AnalyzeRule.getElement).
-    get_element_returns_list: bool = False
-    # E: an empty chapterUrl rule makes the chapter URL the toc page URL (Legado BookChapterList.kt:230-241).
-    empty_chapter_url_rule_uses_base_url: bool = False
-    # U: Unicode format characters (Cf, e.g. U+200B) in source JS are ignored outside string literals (Rhino lexer).
-    js_strip_format_chars: bool = False
-    # G2: the body of a non-2xx response reaches the rules (Legado AnalyzeUrl never checks the status):
-    #     search / explore 404 and 410, and any non-2xx for a pure-JS rule; 403 / 429 / 5xx / Cloudflare stay errors.
-    http_error_body_to_rules: bool = False
-    # Q: a `<first,other>` page segment inside the POST body of a search / explore URL option is chosen by page too
-    #    (Legado AnalyzeUrl.replaceKeyPageJs covers the whole `url,{options}`); only comma segments, so XML body tags
-    #    such as `<search>` survive (BookSourceEngine.swift buildUrlWithOptions applyLegadoPageSegments(requiresComma:)).
-    page_segment_in_post_body: bool = False
-    # H: when the request of the "all chapters" jump page fails (HTTP / transport error) the first page's chapters, backed up before
-    #    the jump, are restored (BookSourceEngine getChapterList catch block); 1.1.1 leaves the cleared list and the TOC fails.
-    all_chapters_jump_failure_restores: bool = False
-    # A10 (R157 E1, mirrors the Swift engine package): rule-engine parity gaps closed in 1.1.2 only.
-    # H: every search / explore item field evaluated before bookUrl (kind, wordCount, lastChapter, intro, coverUrl) is visible to
-    #    the bookUrl rule as `book.*` (Legado BookList.kt:220-281 sets each field on the SearchBook first).
-    search_item_fields_visible_to_book_url: bool = False
-    # B: a chapter-list `@put` / `java.put` is stored on the chapter and reaches the content stage (Legado AnalyzeRule.put
-    #    :740-749 writes BookChapter.variable; BookContent reads it back).
-    chapter_put_reaches_content: bool = False
-    # J: a chapterUrl rule with a JS segment that returns "" does not fall back to the literal template (that injected the
-    #    script source as the URL); the chapter URL stays empty -> BookChapterList.kt:230-241.
-    js_chapter_url_empty_no_literal_fallback: bool = False
-    # G1: the JS Jsoup shim has Element.hasClass / first / last / parents / contains and the `org.jsoup` /
-    #     `Packages.org.jsoup` aliases (Rhino exposes the whole Java package tree).
-    jsoup_shim_extras: bool = False
-    # G4: list helpers (`toArray`, `size`, `get`...) are not enumerable, so `for (i in list)` only sees the indices
-    #     (Rhino NativeJavaList).
-    js_list_helpers_non_enumerable: bool = False
-    # G4: `java.getElements` in JSON mode returns the matched objects (Legado AnalyzeRule.getElements), not strings.
-    js_get_elements_json_objects: bool = False
-    # G5: a `##regex##replacement` suffix on an `@js:` / `<js>` rule is cut off and applied to the script result
-    #     (Legado AnalyzeRule.SourceRule.init :545-620 cuts it for every mode).
-    js_rule_replace_suffix: bool = False
-    # 7: the validation content sample skips volume chapters and accepts an empty volume body (CheckSourceService.kt:211-215,
-    #    BookContent.kt:149).
-    validation_content_sample_skips_volumes: bool = False
-    # I (R157 tocContent): no static "needs interaction" pre-verdict from rule text. The App decides at run time: the bulk
-    #   validation suppresses the interaction (BookSourceInteractionContext.allowsUserInteraction == false), records it, and the
-    #   verdict becomes needsInteraction only when the executed path actually hit it (applySuppressedInteraction). A script that
-    #   merely mentions getVerificationCode / startBrowserAwait on a branch that is not taken (danmeirouwen, lenglengbb) passes.
-    interaction_runtime_verdict_only: bool = False
-    # R157 REV: the validation content sample dedups the first 16 chapters by URL BEFORE the volume filter (App
-    #   BookSourceValidator.keepLastChapterPerURL == Legado BookChapterList.kt:119-128: keep only the LAST chapter per url, reversed
-    #   toc keeps the first), then takes the first remaining chapter. 1.1.1 App takes chapters.first without dedup (a baseUrl
-    #   placeholder row, BookChapterList.kt:230-241, is then the sample).
-    content_sample_dedups_by_url: bool = False
-    # R157 REV: a trailing JS segment of a list rule (`selector<js>..</js>`, `<js>..</js>selector`) runs ONCE on the whole previous
-    #   list / string like Legado AnalyzeRule.getElements. 1.1.1 App: RuleType `.combine` evaluates every segment per item of the
-    #   previous segment (`result` = the item string).
-    list_rule_js_tail_whole_list: bool = False
-    # R157 REV: `java.getString(rule, bool)` honours the second argument as the unescape flag (AnalyzeRule.kt:256). 1.1.1 App
-    #   ignores it and always unescapes.
-    get_string_unescape_flag: bool = False
-    # A11 (R158 E1, mirrors the Swift engine package): rule-engine parity gaps closed in 1.1.2 only.
-    # G: the validation content sample sees duplicates in the WHOLE first toc page, not only in the 16-chapter window
-    #    (Legado BookChapterList.kt:114-125 dedups the whole list, keeping the last occurrence): rows beyond the window evaluate only
-    #    their chapterUrl rule (no JS rule, no extra request, at most 5000 rows; App BookSourceEngine firstPage tail URLs).
-    content_sample_dedups_whole_toc_page: bool = False
-    # A: public-key decrypt with the bare transformation "RSA" retries a failed PKCS1 block as NoPadding and drops the leading zero bytes
-    #    (JsEncodeUtils.kt:77 hands "RSA" to hutool AsymmetricCrypto -> Cipher.getInstance("RSA"), raw RSA on Android).
-    rsa_bare_public_decrypt_no_padding: bool = False
-    # D1: a jsLib function whose body `let` / `const`-redeclares one of its parameters loads (Rhino assigns; JavaScriptCore / QuickJS
-    #     reject it as an early SyntaxError) and `Packages.cn.hutool.core.codec.Base64` exists (hutool is on Legado's classpath).
-    js_param_redeclare_relaxed: bool = False
-    js_hutool_base64_shim: bool = False
-    # 4: `Packages.io.legado.app.help.http.StrResponse(url, body)` builds a response (StrResponse.kt) and a JSON-object `result` has
-    #    the Java Map `get(key)` (null when missing).
-    js_str_response_shim: bool = False
-    js_json_object_result_get: bool = False
-    # 5: `java.setContent(x)` replaces only AnalyzeRule.content; the `result` / `src` bindings stay (AnalyzeRule.kt:84-96, evalJS :774-788).
-    set_content_keeps_result_binding: bool = False
-    # 6: JSONPath `$..[?(@.x == 'y')]` deep-scans and returns every matching object (Jayway pre-order walk).
-    jsonpath_deep_scan_filter: bool = False
-    # 7 (G2): a search response whose URL differs from the request only by the URL fragment (`https://host#我的` vs `https://host/#%E6...`) is
-    #    not a redirect to a landing page (a fragment is never sent; the App's finalUrl != searchUrl guard compares fragment-less URLs).
-    redirect_guard_ignores_url_fragment: bool = False
-    # G6: `java.getElement("$.x")` in JSON mode answers the WHOLE JSONPath value (Legado AnalyzeRule.getElement -> getObject = ctx.read(rule); App
-    #    JSEngine getJSONValue_raw, `JSONPathEngine.selectWholeValueJSON`). 1.1.1 App: getElementRawFn = resolveElementsRule(...).first (the first row's text).
-    js_get_element_json_whole_value: bool = False
-    # R158d (jjwxc explore junk row): a script whose completion value is a DEFINED empty string (`if(c){java.getString("@@tag.a.1@text",false)}` on a row
-    #    without a link) is "" (Legado / Rhino); the App's `s.isEmpty` -> global `result` fallback (JSEngine.evaluate / evaluateToArray) must only apply to
-    #    an `undefined` / `null` completion. 1.1.1 App: any empty script value falls back to `result` (the whole list item).
-    js_empty_completion_keeps_empty: bool = False
-    # A12 (R159 E1, mirrors the Swift engine packages E1-JS / E1-RULE): rule-engine parity gaps closed in 1.1.2 only.
-    # G1: an option-js (`url,{"js": ...}`) sees `java.url` = the request URL being built and a writable `java.headerMap` (put / get / remove ...)
-    #     whose writes reach the request headers (Legado AnalyzeUrl.kt:218, :246-249, :348-360). 1.1.1 App: `java.url` is the source base URL and
-    #     `java.headerMap` is a read-only copy without `put`.
-    js_option_java_url_header_map: bool = False
-    # G2: `"abc".length()` (java.lang.String.length(), callable on a Rhino string) answers the length; the `.length` property is unchanged.
-    js_string_length_method: bool = False
-    # xs8: `Elements.remove(int)` removes the item at that index from the list (Java List.remove(int)); `remove()` without arguments stays the
-    #      DOM removal.
-    js_elements_remove_by_index: bool = False
-    # G3: content that starts with `<?xml` is parsed with the XML parser for CSS / Jsoup rules (Legado AnalyzeByJSoup.kt:25-38), so RSS
-    #     `<link>url</link>` keeps its text (HTML parsers treat `link` as a void element).
-    xml_prefix_uses_xml_parser: bool = False
-    # yamibo: JsoupXpath string operators `^=` `$=` `*=` `~=` `!~` in XPath predicates (Legado's JsoupXpath dependency).
-    xpath_string_operators: bool = False
-    # wenxue88: in the toc, a volume row whose RAW (pre-absolutization) url starts with its title keeps the raw url so the volume filters apply
-    #           (Legado `isVolume && url.startsWith(title)`).
-    toc_volume_raw_url_title_prefix_filter: bool = False
+# R334：App 校验的单源时限（BookSourceValidator.swift runBatches / bulkTimeoutCeilingSeconds / rateLimitedTimeoutSeconds）。
+# 设置里默认的 180 秒只是上限：实际是 20 秒，一次 100 个以上 15 秒；单独校验一个也是 20 秒。
+# 一次校验两个以上时，超时的会在低并发下再查一次，时限 45 秒。
+APP_USER_TIMEOUT_SECONDS = 180
+APP_TIMEOUT_SECONDS = 20
+APP_TIMEOUT_LARGE_SECONDS = 15
+APP_LARGE_COUNT = 100
+APP_RECHECK_TIMEOUT_SECONDS = 45
+APP_RECHECK_CONCURRENCY = 2
+APP_RECHECK_MINIMUM_SOURCES = 2
+APP_RECHECK_MAX_SOURCES = 60  # timeoutRecheckMaxCount
+APP_RECHECK_BUDGET_SECONDS = 180  # timeoutRecheckBudgetSeconds：之后不再开始新的复查
+APP_REPAIR_CHECK_TIMEOUT_SECONDS = 30  # SourceRepairCoordinator：改好的规则再校验一次
+_APP_STAGES = 5  # 搜索 / 发现 / 详情 / 目录 / 正文
 
 
-APP_PROFILES: dict[str, AppProfile] = {
-    "1.1.1": AppProfile("1.1.1", True, "drop", "legacy-global", "invalid"),
-    "1.1.2": AppProfile(
-        "1.1.2", False, "gson-text", "on-demand-builtin", "needsInteraction",
-        list_put_on_whole_content=True, json_leading_dot_deep_scan=True,
-        detail_error_json_requires_empty_info=True, toc_volume_key_excluded=True,
-        txt_shortcut_only_without_toc_rule=True, json_miss_runs_following_js=True,
-        list_item_legado_field_order=True, get_element_returns_list=True,
-        empty_chapter_url_rule_uses_base_url=True, js_strip_format_chars=True,
-        http_error_body_to_rules=True, page_segment_in_post_body=True,
-        all_chapters_jump_failure_restores=True,
-        search_item_fields_visible_to_book_url=True, chapter_put_reaches_content=True,
-        js_chapter_url_empty_no_literal_fallback=True, jsoup_shim_extras=True,
-        js_list_helpers_non_enumerable=True, js_get_elements_json_objects=True,
-        js_rule_replace_suffix=True, validation_content_sample_skips_volumes=True,
-        interaction_runtime_verdict_only=True, content_sample_dedups_by_url=True,
-        list_rule_js_tail_whole_list=True, get_string_unescape_flag=True,
-        content_sample_dedups_whole_toc_page=True, rsa_bare_public_decrypt_no_padding=True,
-        js_param_redeclare_relaxed=True, js_hutool_base64_shim=True,
-        js_str_response_shim=True, js_json_object_result_get=True,
-        set_content_keeps_result_binding=True, jsonpath_deep_scan_filter=True,
-        redirect_guard_ignores_url_fragment=True, js_get_element_json_whole_value=True,
-        js_empty_completion_keeps_empty=True,
-        js_option_java_url_header_map=True, js_string_length_method=True,
-        js_elements_remove_by_index=True, xml_prefix_uses_xml_parser=True,
-        xpath_string_operators=True, toc_volume_raw_url_title_prefix_filter=True,
-    ),
-}
+# R334：App 校验时同一个网站同时最多 2 个书源（BookSourceValidator.swift maxPerHostConcurrency）；电脑端超时复查时只留 1 个。
+APP_PER_HOST_CONCURRENCY = 2
+RECHECK_PER_HOST_CONCURRENCY = 1
 
-_ACTIVE_APP_VERSION: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "readori_app_version", default=DEFAULT_APP_VERSION
+
+def app_source_timeout_seconds(source_count: int) -> int:
+    """The whole-chain time limit the App gives one source in a check of `source_count` sources."""
+    return APP_TIMEOUT_LARGE_SECONDS if source_count >= APP_LARGE_COUNT else APP_TIMEOUT_SECONDS
+
+
+def rate_limited_timeout_seconds(base: float, concurrent_rate: Any) -> float:
+    """More time for a source that must wait between its own requests (`concurrentRate` = plain milliseconds)."""
+    text = str(concurrent_rate or "").strip()
+    if base <= 0 or not re.fullmatch(r"\+?[0-9]+", text, re.ASCII):
+        return base  # "20/60000" (so many per window) gets no extra time in the App
+    return max(base, min(base + (_APP_STAGES - 1) * int(text) / 1000, APP_USER_TIMEOUT_SECONDS, 60))
+
+
+def group_timeout_seconds(base: float, candidates: list[dict[str, Any]] | None) -> float:
+    """The limit of one group: the App checks every variant of a source on its own, the validator one after the other."""
+    return sum(rate_limited_timeout_seconds(base, source.get("concurrentRate")) for source in candidates or []) or base
+
+
+# R338，NetworkManager.defaultUserAgent（与 Legado 的默认值相同）：网页请求、脚本请求和 `source.getHeaderMap()` 都用它，书源自己写了就用书源的；
+# 书源把 User-Agent 写成 "null" 时不发这个请求头（net_guard.GuardedSession）。
+APP_DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+# BookSourceWebUserAgent.systemValue：`java.getWebViewUA()` / `java.getUserAgent()` 返回 iPhone 系统网页自己的标识，只有书源的脚本主动取用时才会发出去。
+APP_WEB_VIEW_USER_AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+
+APP_CHECK_RESPONSE_LIMIT = 2 * 1024 * 1024  # BookSourceValidationResourceBudget.maximumTextResponseBytes：只在 App 校验时限制，阅读不受影响
+# maximumRegexInputUTF16Length：App 校验时正则只看前 96K 个字符（按 UTF-16 计，下同）。超过时记在 detail["largestRegexInputChars"]，
+# 本来能通过的改为「需在 App 确认」（APP_ONLY_LONG_REGEX）。
+APP_CHECK_REGEX_INPUT_LIMIT = 96 * 1024
+APP_CHECK_RISKY_REGEX_INPUT_LIMIT = 12 * 1024  # maximumHighRiskRegexInputUTF16Length：取内容的正则属于 is_risky_regex 时，超过就没有结果
+APP_CHECK_REGEX_PATTERN_LIMIT = 4096  # maximumRegexPatternUTF16Length：正则本身更长时，App 校验整条跳过
+# maximumMarkupRuleInputUTF16Length（R337）：App 校验时其它规则只看 HTML 的前 512K 个字符，超过时记在 detail["largestHtmlInputChars"]，
+# 本来能通过的改为「需在 App 确认」（APP_ONLY_LONG_HTML）。
+# JSON 的上限与响应相同（maximumJSONRuleInputUTF16Length = 2 MB），已由 APP_CHECK_RESPONSE_LIMIT 管住。
+APP_CHECK_MARKUP_INPUT_LIMIT = 512 * 1024
+# RuleContext：规则 `@put` 写进书籍变量的上限（UTF-16）。超过时旧值作废，新值只在当前这一步里有效。
+APP_PUT_VALUE_LIMIT = 10_000  # 单个值必须小于它
+APP_PUT_TOTAL_LIMIT = 65_536  # 全部键和值合计不超过它
+
+
+def utf16_length(text: str) -> int:
+    """`String.utf16.count`: a character outside the BMP counts twice."""
+    return len(text) + (0 if text.isascii() else sum(1 for char in text if char > "\uffff"))
+
+
+def longer_than(text: str, limit: int) -> bool:
+    """`utf16_length(text) > limit` without counting when the answer is clear."""
+    return len(text) > limit or (len(text) * 2 > limit and utf16_length(text) > limit)
+
+
+# ---------------------------------------------------------------------------
+# R337：请求地址（BookSourceEngine.strippingDanglingBraceSuffix / hasGluedHosts / hasEmptyBracesInPath）
+# ---------------------------------------------------------------------------
+
+def join_url(base: str, url: str) -> str:
+    """`urljoin` that keeps empty path segments, like the App's `URL(string:relativeTo:)`: next to `https://proxy/https://site/b/1.html`,
+    `2.html` is `https://proxy/https://site/b/2.html` (`urljoin` makes `https:/site` of it)."""
+    joined = urljoin(base, url)
+    if not base or not url or not joined.lower().startswith(("http://", "https://")):
+        return joined
+    page, target = urlsplit(base), urlsplit(url)
+    if target.scheme or target.netloc or not target.path or "//" not in (target.path if target.path.startswith("/") else page.path + target.path):
+        return joined
+    path = target.path if target.path.startswith("/") else (page.path.rpartition("/")[0] or "") + "/" + target.path
+    kept: list[str] = []
+    segments = path.split("/")[1:]
+    for segment in segments:
+        if segment == "..":
+            kept = kept[:-1]
+        elif segment != ".":
+            kept.append(segment)
+    if segments[-1] in (".", ".."):
+        kept.append("")
+    return urlunsplit((page.scheme, page.netloc, "/" + "/".join(kept), target.query, target.fragment))
+
+
+def is_risky_regex(pattern: str) -> bool:
+    """BulkValidationRegexBudget.isHighRisk: a back reference, a repeated group that repeats or branches inside, or two `.*`."""
+    escaped = in_class = after_risky_group = False
+    groups: list[bool] = []  # per open group: does it repeat something or branch
+    previous = ""
+    wildcards = 0
+    for char in pattern:
+        if escaped:
+            if char.isnumeric():
+                return True
+            escaped = after_risky_group = False
+            previous = char
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char in "*+{":
+            if after_risky_group:
+                return True
+            if previous == ".":
+                wildcards += 1
+                if wildcards > 1:
+                    return True
+            if groups:
+                groups[-1] = True
+            previous = char
+        elif char == ")":
+            after_risky_group = groups.pop() if groups else False
+            previous = char
+        elif char == "|" and groups:
+            groups[-1] = True
+            after_risky_group = False
+            previous = char
+        elif not char.isspace():
+            in_class = char == "["
+            if char == "(":
+                groups.append(False)
+            after_risky_group = False
+            previous = char
+    return False
+
+
+def strip_dangling_brace_suffix(raw: str) -> str:
+    """Cut what a template left at the end of an address: `{`, `,{`, and a `}` that nothing opens. A pair is part of a parameter
+    (`?data=%7B"a":1%7D`) and stays. Plain and percent-encoded braces count together, whatever their case."""
+    text = raw.strip()
+    unopened = len(re.findall(r"\}|%7d", text, re.I)) - len(re.findall(r"\{|%7b", text, re.I))
+    while True:
+        tail = text[-3:].lower()
+        if tail == ",{}":
+            drop = 3
+        elif tail == ", {":
+            drop, unopened = 3, unopened + 1
+        elif tail.endswith(",{"):
+            drop, unopened = 2, unopened + 1
+        elif tail.endswith("{"):
+            drop, unopened = 1, unopened + 1
+        elif tail == "%7b":
+            drop, unopened = 3, unopened + 1
+        elif unopened > 0 and (tail.endswith("}") or tail == "%7d"):
+            drop, unopened = 1 if tail.endswith("}") else 3, unopened - 1
+        else:
+            return text
+        text = text[:-drop].rstrip()
+
+
+def has_glued_hosts(url: str) -> bool:
+    """`https://a.comhttps://b/…`: two addresses with nothing between them, so the outer host is not a host."""
+    _scheme, mark, rest = url.lower().partition("://")
+    return bool(mark) and re.split(r"[/?#]", rest, maxsplit=1)[0].endswith(("http:", "https:"))
+
+
+def has_nested_scheme(url: str) -> bool:
+    """Another `http(s)://` anywhere after the first one. Only a link the App guessed is refused for that."""
+    lower = url.lower()
+    if not lower.startswith(("http://", "https://")):
+        return False
+    rest = lower.partition("://")[2]
+    return "http://" in rest or "https://" in rest
+
+
+def has_empty_braces_in_path(decoded_url: str) -> bool:
+    """`{}` in the path is a placeholder nobody filled in; in the query it is an empty JSON parameter."""
+    return "{}" in decoded_url.partition("?")[0]
+
+
+# ---------------------------------------------------------------------------
+# R337：JS 段里的 `{{规则}}` / `@get:{变量}`（RuleEvaluator.expandScriptRuleTemplates）
+# ---------------------------------------------------------------------------
+
+_SCRIPT_REGEX_KEYWORDS = frozenset(
+    ("return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "instanceof", "yield", "await")
+)
+_SCRIPT_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_NEWLINES = "\n\r\x0b\x0c\x85\u2028\u2029"
+
+
+def script_may_contain_templates(script: str) -> bool:
+    return "{{@" in script or "{{//" in script or "@get:{" in script.lower()
+
+
+def _script_template_at(text: str, start: int) -> tuple[str, str, int] | None:
+    """The placeholder at `start`: ("rule" | "variable", its content, the position after it)."""
+    if text[start] == "@":
+        if text[start:start + 6].lower() != "@get:{":
+            return None
+        close = text.find("}", start + 6)
+        name = text[start + 6:close] if close > start + 6 else ""
+        return ("variable", name, close + 1) if name and not any(char in _NEWLINES for char in name) else None
+    if not text.startswith("{{", start):
+        return None
+    inner_start = start + 2
+    is_xpath = text.startswith("//", inner_start)
+    if not is_xpath and not text.startswith("@", inner_start):
+        return None
+    if is_xpath and text[inner_start + 2:inner_start + 3].isspace():
+        return None  # `{{// a comment` is a code block
+    close = text.find("}}", inner_start)
+    inner = text[inner_start:close] if close > 0 else ""
+    if len(inner) <= (2 if is_xpath else 1) or any(char in _NEWLINES for char in inner) or inner.lower().startswith("@get:{"):
+        return None
+    return "rule", inner, close + 2
+
+
+def replace_script_templates(script: str, replace: Callable[[str, str, bool], str]) -> str:
+    """Every `{{@rule}}` / `{{//xpath}}` / `@get:{name}` of a script, replaced by `replace(kind, content, inside_a_literal)`.
+
+    Comments and regex literals are left alone, and so is everything after a `##` in the code (the replacement tail)."""
+    if not script_may_contain_templates(script):
+        return script
+    count = len(script)
+    output: list[str] = []
+    copied = index = 0
+    template_depth: list[int] = []
+    previous = ""  # the last character that is not white space, and the word it ends
+    word = ""
+    after_space = False
+
+    def is_word(char: str) -> bool:
+        return char.isalnum() or char in "_$"
+
+    def consume(inside_literal: bool) -> bool:
+        nonlocal copied, index
+        if script[index] not in "@{":
+            return False
+        found = _script_template_at(script, index)
+        if found is None:
+            return False
+        kind, content, end = found
+        output.append(script[copied:index])
+        output.append(replace(kind, content, inside_literal))
+        copied = index = end
+        return True
+
+    def skip_literal(quote: str) -> None:
+        """A quoted string or the text of a template literal, up to its end (or up to `${`)."""
+        nonlocal index
+        while index < count:
+            char = script[index]
+            if char == "\\":
+                index += 2
+            elif char == quote:
+                index += 1
+                return
+            elif quote != "`" and char in _NEWLINES:
+                return
+            elif quote == "`" and script.startswith("${", index):
+                index += 2
+                template_depth.append(0)
+                return
+            elif not consume(True):
+                index += 1
+
+    while index < count:
+        char = script[index]
+        was_space, after_space = after_space, False
+        if not template_depth and script.startswith("##", index):
+            break
+        if consume(False):
+            previous, word = ")", ""
+        elif char in "'\"`":
+            index += 1
+            skip_literal(char)
+            previous, word = char, ""
+        elif script.startswith("//", index):
+            while index < count and script[index] not in _NEWLINES:
+                index += 1
+        elif script.startswith("/*", index):
+            end = script.find("*/", index + 2)
+            index = count if end < 0 else end + 2
+        elif char == "/":
+            regex_allowed = word in _SCRIPT_REGEX_KEYWORDS if previous and is_word(previous) else previous not in (")", "]", "}")
+            index += 1
+            inside_class = False
+            while regex_allowed and index < count:
+                item = script[index]
+                if item == "\\":
+                    index += 2
+                    continue
+                if item in _NEWLINES:
+                    break
+                index += 1
+                if item == "/" and not inside_class:
+                    break
+                inside_class = item == "[" or (inside_class and item != "]")
+            previous, word = "/", "x" if regex_allowed else ""
+        elif char == "}" and template_depth and template_depth[-1] == 0:
+            template_depth.pop()
+            index += 1
+            skip_literal("`")
+            previous, word = "`", ""
+        elif char.isspace():
+            after_space = True
+            index += 1
+        else:
+            if template_depth and char in "{}":
+                template_depth[-1] += 1 if char == "{" else -1
+            if not is_word(char):
+                word = ""
+            elif not was_space and previous and is_word(previous) and word:
+                word += char
+            else:
+                word = char
+            previous = char
+            index += 1
+    if not copied:
+        return script
+    output.append(script[copied:])
+    return "".join(output)
+
+
+def escaped_for_script_literal(value: str) -> str:
+    """Text for the inside of a JS string: everything but letters and digits as `\\uXXXX`, so no value can end the literal."""
+    output: list[str] = []
+    for char in value:
+        if (char.isalnum() if char.isascii() else char.isalpha()):
+            output.append(char)
+        else:
+            units = char.encode("utf-16-be", "surrogatepass")
+            output.extend(f"\\u{units[at]:02x}{units[at + 1]:02x}" for at in range(0, len(units), 2))
+    return "".join(output)
+
+
+def script_value_expression(value: str) -> str:
+    """A value in a place where the script has code: always data, whatever the page says."""
+    text = value.strip()
+    if text in ("true", "false", "null"):
+        return text
+    if _SCRIPT_NUMBER.fullmatch(text):
+        return f"({text})" if text.startswith("-") else text
+    if (text[:1], text[-1:]) in (("{", "}"), ("[", "]")):
+        try:
+            json.loads(text, parse_constant=lambda _name: 1 / 0)
+        except (ValueError, ZeroDivisionError, RecursionError):
+            pass
+        else:
+            return f'JSON.parse("{escaped_for_script_literal(text)}")'
+    return f'"{escaped_for_script_literal(value)}"'
+
+
+def rule_starts_with_javascript(rule: Any) -> bool:
+    """BookSourceEngine.ruleStartsWithJavaScript: such a rule gets a `callback(…)` body as it is."""
+    text = str(rule or "").strip()
+    if text[:1] in ("-", "+"):
+        text = text[1:].strip()
+    return text[:4].lower() in ("<js>", "@js:")
+
+
+# ---------------------------------------------------------------------------
+# R337：已下架的样本书、接口的升级提示（SourceRepairPageAnalysis / BookSourceValidator）
+# ---------------------------------------------------------------------------
+
+REPLACED_SAMPLE_NOTE = "第 1 本已下架，改用第 2 本"
+RETIRED_CLIENT_NOTICE = "接口提示版本过低、已停用，不是章节内容"
+_SHORT_PAGE = 200
+_PAGE_PREFIX = 120_000
+_REMOVED_BOOK_MARKERS = (
+    "已下架", "已被下架", "已经下架", "已經下架", "小说不存在", "小說不存在", "书籍不存在", "書籍不存在", "作品不存在",
+    "图书不存在", "圖書不存在", "该书不存在", "該書不存在", "此书不存在", "此書不存在", "本书不存在", "本書不存在",
+)
+_MISSING_PAGE_MARKERS = (
+    "页面不存在", "頁面不存在", "网页不存在", "網頁不存在", "页面未找到", "頁面未找到", "找不到页面", "找不到頁面",
+    "404 not found", "page not found",
+)
+_ERROR_HEADLINE_MARKERS = ("出错", "出錯", "错误", "錯誤", "抱歉", "对不起", "對不起", "404", "page not found")
+_PARKED_MARKERS = (
+    "域名出售", "域名转让", "域名轉讓", "域名交易", "此域名可出售", "本域名出售", "域名停放", "域名已过期", "域名已過期",
+    "this domain is for sale", "buy this domain", "domain is for sale", "domain for sale", "正在出售中", "purchase this domain",
+    "domain is available for purchase", "domain has expired", "parked domain", "domain parking", "domain may be for sale")
+_VERIFICATION_MARKERS = (
+    "cf-chl", "cf_chl", "challenge-platform", "just a moment", "checking your browser", "cf-browser-verification",
+    "attention required", "ddos-guard", "captcha", "geetest", "turnstile", "verify you are human", "are you a robot", "access denied",
+    "人机验证", "人機驗證", "安全验证", "安全驗證", "滑动验证", "滑動驗證", "请完成验证", "請完成驗證", "验证码", "驗證碼", "安全检查", "安全檢查")
+_RATE_LIMIT_MARKERS = (
+    "访问过于频繁", "請求過於頻繁", "请求过于频繁", "操作过于频繁", "搜索间隔", "搜索时间间隔", "秒内只能", "系统限制的搜索",
+    "too many requests", "rate limit")
+_LOGIN_DEMANDS = (
+    "请先登录", "请登录后", "登录后才能", "登录后阅读", "需要登录", "請先登入", "請先登錄", "請登入後",
+    "please log in", "please sign in", "login required")
+_LOGIN_MARKERS = (*_LOGIN_DEMANDS, "您还没有登录", "尚未登录", "尚未登入")  # these three may be no more than the head of a page for guests
+_PAID_MARKERS = (
+    "vip章节", "vip章節", "订阅本章", "訂閱本章", "付费章节", "付費章節", "购买本章", "購買本章", "请先购买", "請先購買",
+    "需要订阅", "需要訂閱", "余额不足", "餘額不足", "purchase this chapter", "subscribe to read")
+# The kinds of short page that say nothing about the book, and where their words are looked for.
+_OTHER_PAGE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("source", _PARKED_MARKERS), ("source", _VERIFICATION_MARKERS), ("notice", _RATE_LIMIT_MARKERS), ("text", (*_LOGIN_MARKERS, *_PAID_MARKERS)))
+_ALERT = re.compile(r"""\balert\s*\(\s*(?:"([^"\r\n]{1,200})"|'([^'\r\n]{1,200})')""", re.I)
+_LANDER = re.compile(r"""location(?:\.href)?\s*(?:=|\.replace\(|\.assign\()\s*["']/lander(?:[/?"'])""", re.I)
+_INVISIBLE_TAG = re.compile(r"<(script|style|noscript|template)(?![\w-])", re.I | re.ASCII)
+
+
+def page_visible_text(html: str) -> str:
+    """The text a reader sees in the first part of a page. An unclosed script or comment hides everything after it."""
+    text = html[:_PAGE_PREFIX]
+    lower = text.lower() if len(text.lower()) == len(text) else text
+    output: list[str] = []
+    index = 0
+    while index < len(text):
+        start = text.find("<", index)
+        if start < 0:
+            output.append(text[index:])
+            break
+        output.append(text[index:start])
+        hidden = _INVISIBLE_TAG.match(text, start)
+        if text.startswith("<!--", start):
+            close = text.find("-->", start + 4)
+            end = close + 2 if close >= 0 else -1
+        elif hidden:
+            close = lower.find("</" + hidden.group(1).lower(), hidden.end())
+            end = text.find(">", close) if close >= 0 else -1
+        else:
+            end = text.find(">", start)
+            if end < 0 or end - start > 4_000:
+                output.append("<")
+                index = start + 1
+                continue
+        if end < 0:
+            break
+        output.append(" ")
+        index = end + 1
+    return " ".join("".join(output).replace("&nbsp;", " ").replace("&amp;", "&").split())
+
+
+def _notice_text(visible: str, body: str) -> str:
+    """What the page tells the reader: its text and, on a nearly empty page, what a script pops up with `alert("…")`. Nothing is run."""
+    alert = _ALERT.search(body[:4_000]) if len(visible) < _SHORT_PAGE else None
+    return visible + (" " + "".join(alert.groups("")) if alert else "")
+
+
+def _has_any(text: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in text for marker in markers)
+
+
+def page_kind(status: int, body: str) -> str:
+    """SourceRepairPageAnalysis.classify, in its order: "parked", "verification", "rateLimited", "login", "paid", "forbidden", "notFound",
+    "serverError"; "" for an ordinary page. A limit that also says 「请先登录」 is a login: waiting does not help."""
+    head = body[:_PAGE_PREFIX].lower()
+    visible = page_visible_text(body)
+    text = visible.lower()
+    if (_has_any(head, _PARKED_MARKERS) and len(text) < 3_000) or (len(text) < 50 and _LANDER.search(head[:4_000])):
+        return "parked"
+    if (status in (403, 429, 503) or len(text) < 800) and _has_any(head, _VERIFICATION_MARKERS):
+        return "verification"
+    notice = _notice_text(visible, body).lower()
+    limited = len(text) < 800 and _has_any(notice, _RATE_LIMIT_MARKERS)
+    wants_login = limited and _has_any(notice, _LOGIN_DEMANDS)
+    if status == 429 or (limited and not wants_login):
+        return "rateLimited"
+    if status == 401 or wants_login or (len(text) < 800 and _has_any(text, _LOGIN_MARKERS)):
+        return "login"
+    if len(text) < 1_500 and _has_any(text, _PAID_MARKERS):
+        return "paid"
+    if status == 403:
+        return "forbidden"
+    if status in (404, 410):
+        return "notFound"
+    if status >= 500:
+        return "serverError"
+    if len(text) < _SHORT_PAGE and _has_any(text, _MISSING_PAGE_MARKERS) and _has_any(text, _ERROR_HEADLINE_MARKERS):
+        return "notFound"
+    return ""
+
+
+# Only a verification page has this code. `challenge-platform` is on ordinary pages too, `captcha` often belongs to a login box.
+_CHALLENGE_CODE = ("cf-chl", "cf_chl", "cf-browser-verification")
+_HIDES_SOMETHING = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|\shidden[\s=>/]", re.I)
+_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
+
+
+def _shown_notice(body: str) -> str:
+    """`_notice_text`, lowercase, without the elements that are marked as hidden. What a style sheet hides cannot be told."""
+    head = body[:_PAGE_PREFIX]
+    if _HIDES_SOMETHING.search(head):
+        try:
+            page = lxml_html.document_fromstring(head.encode("utf-8", "replace"), parser=lxml_html.HTMLParser(encoding="utf-8"))
+            for node in page.xpath("//*[@hidden or @style]"):
+                if "hidden" in node.attrib or _HIDDEN_STYLE.search(node.get("style", "")):
+                    if node.getparent() is not None:
+                        node.drop_tree()
+            body = lxml_html.tostring(page, encoding="unicode")
+        except (ValueError, etree.LxmlError):
+            pass
+    return _notice_text(page_visible_text(body), body).lower()
+
+
+def _demands_something(notice: str, body: str) -> bool:
+    return len(notice) < 800 and (_has_any(notice, _LOGIN_DEMANDS) or _has_any(notice, _VERIFICATION_MARKERS)
+                                  or _has_any(body[:_PAGE_PREFIX].lower(), _CHALLENGE_CODE))
+
+
+def asks_for_user(body: str) -> bool:
+    """R347 (SourceRepairPageAnalysis.asksForUser): a short page wants a login or a verification first, however long one waits. Only words a
+    reader sees count, not those of a script or a hidden login box."""
+    return _demands_something(_shown_notice(body), body)
+
+
+def refusal_kind(status: int, body: str, volume_title: str) -> str:
+    """R347 (refusalSignal, confirmsUserDemand): a volume row may have no text of its own, unless the page that came is a verification, a
+    login, a limit or an error. A page of kind "verification" or "login" with a good status is looked at once more: one that shows the title of
+    the volume and does not ask for a login is the page of the volume, whatever its scripts and its head say."""
+    kind = page_kind(status, body)
+    if kind in ("rateLimited", "forbidden", "notFound", "serverError"):
+        return kind
+    if kind not in ("verification", "login"):
+        return ""
+    if not 200 <= status < 300:
+        return kind
+    head = body[:_PAGE_PREFIX].lower()
+    notice = _shown_notice(body)
+    if _has_any(head, _CHALLENGE_CODE) or _has_any(notice, _LOGIN_DEMANDS):
+        return kind
+    title = "".join(volume_title.lower().split())  # one letter is on a page by chance too easily: no title
+    if len(title) >= 2 and title in "".join(notice.split()):
+        return ""
+    if _demands_something(notice, body):
+        return kind
+    if len(page_visible_text(body)) >= 50:
+        return ""
+    if len(title) >= 2:
+        return kind
+    return kind if kind == "verification" and _has_any(
+        head, tuple(marker for marker in _VERIFICATION_MARKERS if marker != "challenge-platform")) else ""
+
+
+REFUSED_VOLUME_NOTES = {
+    "verification": "卷章节的页面要求完成验证", "login": "卷章节的页面要求先登录", "rateLimited": "卷章节的页面说访问太频繁",
+    "forbidden": "网站拒绝打开卷章节的页面", "notFound": "卷章节的页面不存在", "serverError": "打开卷章节的页面时网站出错"}
+EMPTY_VOLUME_NOTE = "卷章节无正文"
+
+
+# What a firewall says with an ordinary status (SourceRepairMobileIdentity.blockedPagePhrases).
+_BLOCKED_PAGE_PHRASES = (
+    "请求已被拦截", "請求已被攔截", "访问已被拦截", "訪問已被攔截", "访问被拦截", "网站防火墙", "網站防火牆",
+    "you have been blocked", "request blocked", "request has been blocked",
 )
 
 
-def normalize_app_version(value: object) -> str:
-    """去空白后必须是受支持的版本，否则抛 ValueError（CLI 与 server 用；`both` 不是档案）。"""
-    text = str(value if value is not None else "").strip()
-    if text not in APP_PROFILES:
-        raise ValueError(f"unsupported App version {text!r}; expected one of {', '.join(SUPPORTED_APP_VERSIONS)}")
-    return text
+_SEARCH_COOLDOWN = re.compile(
+    r"(?:间隔|間隔)[^0-9]{0,12}([0-9]{1,5})\s*秒|([0-9]{1,5})\s*秒(?:之?[内內])?(?:只能|后再|後再|后重试|後重試)")
 
 
-def current_app_version() -> str:
-    return _ACTIVE_APP_VERSION.get()
+def asks_to_slow_down(body: str) -> bool:
+    """R340 (SourceRepairPageAnalysis.retryNoticeSeconds): a short page that says 「请间隔 5 秒」 or 「请10秒后重试」, however long. Only a
+    refusal; what the check waits for is the strict `search_interval_seconds`."""
+    text = _notice_text(page_visible_text(body), body)
+    match = _SEARCH_COOLDOWN.search(text) if len(text) < 800 else None
+    return match is not None and int(match.group(1) or match.group(2)) >= 1
 
 
-def current_app_profile() -> AppProfile:
-    return APP_PROFILES[current_app_version()]
+def page_signal(status: int, body: str, requested: str = "", landed: str = "") -> str:
+    """R340 (SourceRepairMobileIdentity.isRefusal): does the site refuse, or want something of the user? "verification", "forbidden",
+    "rateLimited", "login" (or paid), "interval" (statedSearchInterval: a 2xx page that only names the 1 to 30 seconds between two searches), or
+    "status" for any other answer that is neither 2xx nor 「页面不存在」 (a 503 is often a limit). "" for an
+    ordinary page."""
+    if landed and landed != requested and any(
+            hint in landed.lower().partition("?")[0] for hint in ("captcha", "verify", "challenge", "antibot", "anti-bot")):
+        return "verification"
+    head = body[:_PAGE_PREFIX].lower()
+    visible = page_visible_text(body)
+    text = visible.lower()
+    if (status in (403, 429, 503) or len(text) < 800) and _has_any(head, _VERIFICATION_MARKERS):
+        return "verification"
+    if status == 403 or any(phrase in body.lower() for phrase in _BLOCKED_PAGE_PHRASES):
+        return "forbidden"
+    interval = search_interval_seconds(body)
+    only_interval = 200 <= status < 300 and 1 <= interval <= LONGEST_SEARCH_WAIT
+    notice = _notice_text(visible, body).lower()
+    if status == 429 or (len(text) < 800 and _has_any(notice, _RATE_LIMIT_MARKERS)):
+        if status != 429 and _has_any(notice, _LOGIN_DEMANDS):
+            return "login"
+        return "interval" if only_interval else "rateLimited"
+    if status in (401, 402) or (len(text) < 800 and _has_any(text, _LOGIN_MARKERS)) or (len(text) < 1_500 and _has_any(text, _PAID_MARKERS)):
+        return "login"
+    if only_interval:
+        return "interval"
+    if interval or asks_to_slow_down(body):
+        return "rateLimited"
+    return "" if 200 <= status < 300 or status in (404, 410) else "status"
 
 
-def _profile_for(version: str | None) -> AppProfile:
-    if version is None:
-        return current_app_profile()
-    return APP_PROFILES[normalize_app_version(version)]
+_SEARCH_INTERVAL = re.compile(
+    r"(?:搜索|搜尋|查询|查詢)[^0-9。！!]{0,12}(?:间隔|間隔)[^0-9。！!]{0,12}([0-9]{1,5})\s*秒"
+    r"|([0-9]{1,5})\s*秒(?:之?[内內])?(?:只能|仅能|僅能)(?:搜索|搜尋|查询|查詢)", re.I)
+_EMPTY_SEARCH_MARKERS = (
+    "没有找到", "沒有找到", "没有搜索到", "沒有搜尋到", "未找到", "找不到", "无结果", "無結果", "没有结果", "沒有結果", "暂无", "暫無",
+)
 
 
-@contextmanager
-def app_profile_scope(version: str) -> Iterator[AppProfile]:
-    normalized = normalize_app_version(version)
-    token = _ACTIVE_APP_VERSION.set(normalized)
-    try:
-        yield APP_PROFILES[normalized]
-    finally:
-        _ACTIVE_APP_VERSION.reset(token)
+def search_interval_seconds(body: str) -> int:
+    """R340: a search page that only says 「搜索间隔 120 秒」: the seconds. 0 for anything else; a page that also says nothing was found did
+    carry out the search."""
+    if len(body.encode("utf-8", "ignore")) >= 20_000:
+        return 0
+    text = _notice_text(page_visible_text(body), body)
+    if len(text) >= _SHORT_PAGE + 200 or any(marker in text for marker in _EMPTY_SEARCH_MARKERS):
+        return 0
+    match = _SEARCH_INTERVAL.search(text)
+    return int(match.group(1) or match.group(2)) if match else 0
 
 
-def run_in_current_profile(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """在当前上下文的一份拷贝里同步执行 fn（拷贝里的档案与调用方一致，fn 内部改动不会外泄）。"""
-    return contextvars.copy_context().run(fn, *args, **kwargs)
+LONGEST_SEARCH_WAIT = 30  # seconds between two searches the check waits for, once
+SEARCH_SAMPLE_WORDS = ("斗罗大陆", "凡人修仙传", "诡秘之主")  # BookSourceValidator.repairCheckKeywords
+INCOMPLETE_TOC_NOTE = "目录可能不完整"
 
 
-def bind_current_profile(fn: Callable[..., Any]) -> Callable[..., Any]:
+def search_interval_note(seconds: int, needs_user: bool = False) -> str:
+    return f"网站限制搜索间隔（{seconds} 秒），过一会儿再单独验证" + ("；网站还要求先登录或完成验证" if needs_user else "")
+
+
+def other_search_word(used: str) -> str:
+    """The well-known title that is tried when the first word finds no book."""
+    return next(word for word in SEARCH_SAMPLE_WORDS if word != used.strip())
+
+
+# ---------------------------------------------------------------------------
+# R340：正文里的标签（ContentCleaner.stripHTMLTags）
+# ---------------------------------------------------------------------------
+
+_HTML_TAGS = (
+    "a|abbr|article|aside|b|bdi|bdo|big|blockquote|body|br|button|center|cite|code|dd|del|dfn|div|dl|dt|em|figcaption|figure|font|footer|form"
+    "|h[1-6]|head|header|hr|html|i|iframe|img|image|input|ins|kbd|label|li|link|main|mark|meta|nav|o:p|ol|option|p|pre|q|rp|rt|ruby|s|samp"
+    "|script|section|select|small|source|span|strike|strong|style|sub|sup|svg|table|tbody|td|textarea|tfoot|th|thead|time|title|tr|tt|u|ul"
+    "|video|wbr"
+)
+_HTML_ATTRIBUTE = (
+    r"""\s+[A-Za-z_:@][A-Za-z0-9_:.@-]*\s*=\s*(?:"[^"]*"(?:\s*[;,"'])*|'[^']*'(?:\s*[;,"'])*|[^\s"'<>=`]+)"""
+    r"""|\s+data-[A-Za-z0-9_-]+(?=[\s/>])"""
+)
+_HTML_SWITCH = r"\s+(?:allowfullscreen|async|checked|controls|defer|disabled|readonly|selected)(?=[\s/>])"
+# Only real tags: English text such as `<You have gained a level>` or `<b selected>` stays.
+_HTML_TAG = re.compile(
+    rf"</?(?:(?:{_HTML_TAGS})(?=[\s/>])(?:{_HTML_ATTRIBUTE})*"
+    rf"|(?:iframe|input|script|textarea|video)(?=[\s/>])(?:{_HTML_ATTRIBUTE}|{_HTML_SWITCH})*)\s*/?>", re.I)
+_QUOTED = r"""(?:"[^"<>]*"|'[^'<>]*')"""
+# A tag whose spaces a `##\s` in the rule took away: `<divclass="con">`. Short names that make up ordinary words need class / style / href.
+_GLUED_TAG = re.compile(
+    r"<(?!(?:a|b|i|p|q|s|u|em|sub|sup|tt)(?:id|align|src|data-))"
+    rf"(?:(?:{_HTML_TAGS})(?:class|id|style|align|src|href|data-[a-z0-9_-]+)|(?:img|iframe)(?:alt|width|height|title|name)"
+    rf"|font(?:color|size|face)|tablewidth)={_QUOTED}[a-z0-9_:.@-]*(?:={_QUOTED}[a-z0-9_:.@-]*)*/?>", re.I)
+# ContentCleaner.gluedBlockTagPattern: the same for a value without quotes, or with more attributes after it: `<divclass=con>`.
+_GLUED_BLOCK_TAG = re.compile(
+    r"""<(?:(?:div|article|h[1-6]|hr|br|dd|dl)(?:(?:class|style|align|title)=|id=(?=["'a-z]))|p(?:class|style|align|title)=)"""
+    rf"""(?:{_QUOTED}|[^\s<>"'])*>""", re.I)
+_HIDDEN_BLOCKS = re.compile(
+    r"<script[^>]*>[\s\S]*?</script>|<style[^>]*>[\s\S]*?</style>|<!\[CDATA\[[\s\S]*?\]\]>|<\?xml[^>]*\?>"
+    r"|<!--[\s\S]*?-->|<(?:!(?:DOCTYPE|\[)|\?xml)[^<>]*>|[\ufeff\u2060\u200b]", re.I)
+
+
+def strip_html_tags(text: str) -> str:
+    text = _HTML_TAG.sub("", text)
+    if '="' in text or "='" in text:
+        text = _GLUED_TAG.sub("", text)
+    return _GLUED_BLOCK_TAG.sub("", text) if "=" in text and "<" in text else text
+
+
+def content_text(text: str) -> str:
+    """The text of a chapter as the App shows it, to tell a chapter from one that holds nothing but markup."""
+    return html_module.unescape(strip_html_tags(_HIDDEN_BLOCKS.sub("", text))).strip()
+
+
+# ---------------------------------------------------------------------------
+# R340：修复时改用手机版标识（SourceRepairMobileIdentity）
+# ---------------------------------------------------------------------------
+
+# iOS 18.5 的 Safari；App 用同一写法，版本号跟着系统走。
+PHONE_USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+    "Version/18.5 Mobile/15E148 Safari/604.1"
+)
+_CREDENTIAL_MARKERS = (
+    "cookie", "authorization", "bearer", "token", "x-api-key", "apikey", "api-key", "api_key", "signature", "secret", "session", "cache.get",
+    "passw", "getlogininfo", "getloginheader", "putloginheader", "source.getvariable", "source.putvariable", "source.variable",
+)
+_SIGN_PARAMETER = re.compile(r"""(?<![A-Za-z])(?:sign|SIGN|Sign)(?![A-Za-z])|[a-z0-9]Sign(?![a-z])|[Ss]ign["']?\s*[=:]""")
+
+
+def with_phone_identity(record: dict[str, Any]) -> dict[str, Any] | None:
+    """The record with one more request header, the User-Agent of a phone; the header text it had stays as it was. None when the source names
+    a User-Agent itself (header or addresses), or its header is a script, a template, no plain JSON object, or carries something personal."""
+    header = record.get("header")
+    if header is not None and not isinstance(header, str):
+        return None
+    if any("user-agent" in str(record.get(key) or "").lower() for key in ("header", "searchUrl", "exploreUrl")):
+        return None
+    old = (header or "").strip()
+    low = old.lower()
+    if any(mark in low for mark in ("@js:", "<js>", "{{", "java.", "@webjs", "eval(", *_CREDENTIAL_MARKERS)) or _SIGN_PARAMETER.search(old):
+        return None
+    entry = f'"User-Agent":"{PHONE_USER_AGENT}"'
+    combined = "{" + entry + "}"
+    if old:
+        try:
+            present = json.loads(old)
+            if not isinstance(present, dict):
+                return None
+            if present:
+                combined = old[:-1] + "," + entry + "}"
+            if len(json.loads(combined)) != len(present) + 1:
+                return None
+        except (ValueError, RecursionError):
+            return None
+    return {**record, "header": combined}
+
+
+def is_removed_book_page(status: int, body: str) -> bool:
+    """The book is gone: 404 / 410, or a page with nothing but a short 「已下架」/「不存在」. A parked domain, a verification, a rate limit,
+    a login and a paid page say nothing about the book."""
+    if status in (404, 410):
+        return True
+    if not 200 <= status < 300:
+        return False
+    visible = page_visible_text(body)
+    if len(visible) >= _SHORT_PAGE:
+        return False
+    notice = _notice_text(visible, body)
+    head = body[:_PAGE_PREFIX].lower()
+    if len(visible) < 50 and _LANDER.search(head[:4_000]):
+        return False
+    text = visible.lower()
+    places = {"source": head, "notice": notice.lower(), "text": text}
+    if any(marker in places[place] for place, markers in _OTHER_PAGE_MARKERS for marker in markers):
+        return False
+    if any(marker in text for marker in _MISSING_PAGE_MARKERS) and any(marker in text for marker in _ERROR_HEADLINE_MARKERS):
+        return True
+    return len(notice) < _SHORT_PAGE and any(marker in notice for marker in _REMOVED_BOOK_MARKERS)
+
+
+def is_retired_client_notice(content: str) -> bool:
+    """「版本过低，已停止使用，请升级」 sent in place of a chapter. All four signs are needed; the caller makes sure there is no picture."""
+    text = content.strip().lower()
+    if not text or len(text) > 300:
+        return False
+    head = text[:40]
+    retired = ("停用", "停止使用")
+    return (
+        "版本" in head
+        and any(word in head for word in ("过低", "過低", "太低", "过旧", "過舊", *retired))
+        and any(word in text for word in ("升级", "升級", "更新"))
+        and any(word in text for word in (*retired, "无法使用", "無法使用", "不能使用", "app"))
+    )
+
+
+def bind_context(fn: Callable[..., Any]) -> Callable[..., Any]:
     """现在就捕获当前上下文，返回可以交给 `threading.Thread(target=...)` 的包装函数。
 
-    线程不会继承 contextvar；必须在「创建线程的那一侧」调用本函数，包装函数在线程里运行时用的是捕获时的档案。
+    线程不会继承 contextvar；必须在「创建线程的那一侧」调用本函数，包装函数在线程里用的是捕获时的上下文。
     每个线程各调用一次：同一个 Context 对象不能被多个线程同时进入。
     """
     ctx = contextvars.copy_context()
@@ -269,96 +836,7 @@ def bind_current_profile(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 # ---------------------------------------------------------------------------
-# A1：@js: searchUrl 字面量捷径（1.1.1）
-# ---------------------------------------------------------------------------
-
-_SWIFT_URL_TERMINATORS = frozenset("\"' \n\r>)`")
-_HTTPS_RE = re.compile(r"https://", re.IGNORECASE | re.ASCII)
-_HTTP_RE = re.compile(r"http://", re.IGNORECASE | re.ASCII)
-
-
-def swift_trim_whitespaces(text: str) -> str:
-    """等价于 Swift `trimmingCharacters(in: .whitespaces)`：只去 Unicode Zs 和制表符，不去换行。"""
-
-    def is_ws(ch: str) -> bool:
-        return ch == "\t" or unicodedata.category(ch) == "Zs"
-
-    start = 0
-    end = len(text)
-    while start < end and is_ws(text[start]):
-        start += 1
-    while end > start and is_ws(text[end - 1]):
-        end -= 1
-    return text[start:end]
-
-
-def _swift_cluster_is_extended(text: str, index: int) -> bool:
-    """text[index] 之后是否紧跟组合记号（同一个 Swift Character 不再等于终止符本身）。"""
-    nxt = index + 1
-    if nxt >= len(text):
-        return False
-    ch = text[nxt]
-    return ch == "‍" or unicodedata.category(ch) in ("Mn", "Me", "Mc")
-
-
-def app111_extract_first_http_url(text: str) -> str | None:
-    """逐字移植 1.1.1 `BookSource.extractFirstHttpUrl`（2a2239e Models/BookSource.swift:816-845）。
-
-    - 不区分大小写，取 `https://` 与 `http://` 中先出现的一个（同位置不可能，平局取 https）；
-    - 前缀之后逐个 Swift Character 扫描，遇到 `"` `'` 空格 `\\n` `\\r` `>` `)` 反引号停止，扫到末尾就取到末尾；
-    - `\\r\\n` 在 Swift 里是一个 Character，既不等于 `\\n` 也不等于 `\\r`，所以不会结束扫描（两字符一起跳过）；
-      终止字符后面紧跟组合记号时同理（`\\n` / `\\r` 是控制字符，不会与后续记号合并）。
-    """
-    if not text:
-        return None
-    https = _HTTPS_RE.search(text)
-    http = _HTTP_RE.search(text)
-    if https is not None and (http is None or https.start() <= http.start()):
-        start, prefix_len = https.start(), 8
-    elif http is not None:
-        start, prefix_len = http.start(), 7
-    else:
-        return None
-    i = start + prefix_len
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\r" and text[i : i + 2] == "\r\n":
-            i += 2
-            continue
-        if ch in _SWIFT_URL_TERMINATORS:
-            if ch not in "\r\n" and _swift_cluster_is_extended(text, i):
-                i += 2
-                while i < n and (text[i] == "‍" or unicodedata.category(text[i]) in ("Mn", "Me", "Mc")):
-                    i += 1
-                continue
-            url = text[start:i]
-            return url or None
-        i += 1
-    url = text[start:]
-    return url or None
-
-
-def app_search_url_template(src: dict[str, Any], version: str | None = None) -> str:
-    """App 实际拿去请求的 searchUrl 模板（交给 build_url_with_options 之前）。
-
-    1.1.1：`.whitespaces` 修剪后以 `@js:`（不区分大小写）开头，就用字面量当模板；取不到字面量则保留原文执行脚本。
-    1.1.2：`searchUrl.strip()` 原样交给管线（脚本返回值才是搜索地址）。
-    """
-    profile = _profile_for(version)
-    raw = src.get("searchUrl") if isinstance(src, dict) else None
-    if not isinstance(raw, str):
-        return ""
-    if profile.search_url_js_literal_shortcut:
-        trimmed = swift_trim_whitespaces(raw)
-        if trimmed.lower().startswith("@js:"):
-            return (app111_extract_first_http_url(trimmed) or raw).strip()
-        return trimmed.strip()
-    return raw.strip()
-
-
-# ---------------------------------------------------------------------------
-# A2：String 字段的 JSON 数组 / 对象（App 解码视图）
+# String 字段的 JSON 数组 / 对象（App 解码视图）
 # ---------------------------------------------------------------------------
 
 BOOK_SOURCE_STRING_FIELDS: tuple[str, ...] = (
@@ -459,8 +937,8 @@ def gson_json_text(value: Any, depth: int = 0) -> str | None:
         return None
 
 
-def _lenient_string(value: Any, mode: str) -> str | None:
-    """`decodeLenientStringIfPresent`：String / 数字 / 布尔 → String；容器按档案处理；null 与其它类型 → None（缺失）。"""
+def _lenient_string(value: Any) -> str | None:
+    """`decodeLenientStringIfPresent`：String / 数字 / 布尔 → String；数组 / 对象 → 紧凑 JSON 文本；null 与其它类型 → None（缺失）。"""
     if value is None:
         return None
     if isinstance(value, str):
@@ -478,9 +956,7 @@ def _lenient_string(value: Any, mode: str) -> str | None:
             return str(int(value))
         return repr(value)
     if isinstance(value, (list, dict)):
-        if mode == "gson-text":
-            return gson_json_text(value)
-        return None
+        return gson_json_text(value)
     return None
 
 
@@ -519,36 +995,34 @@ def _decode_rule_value(rule_key: str, value: Any) -> dict[str, Any] | None:
     return None
 
 
-def _apply_string_fields(target: dict[str, Any], fields: tuple[str, ...], mode: str) -> None:
+def _apply_string_fields(target: dict[str, Any], fields: tuple[str, ...]) -> None:
     for field in fields:
         if field not in target:
             continue
-        text = _lenient_string(target[field], mode)
+        text = _lenient_string(target[field])
         if text is None:
             del target[field]
         else:
             target[field] = text
 
 
-def app_decode_view(src: dict[str, Any], version: str | None = None) -> tuple[dict[str, Any], str]:
-    """按档案生成「App 解码视图」，在规则求值之前使用；不修改入参。返回 `(view, error)`，error 为空表示导入成功。
+def app_decode_view(src: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """生成「App 解码视图」，在规则求值之前使用；不修改入参。返回 `(view, error)`，error 为空表示导入成功。
 
-    - String 字段是 list / dict：1.1.1 删除该键，1.1.2 变成紧凑 JSON 文本；
-    - 数字 / 布尔按 App 转字符串（两档案相同）；null 删除；
-    - header 是对象时两档案都保持对象不变，是数组时按 String 字段处理；
-    - 规则字段写成 JSON 字符串时解开（两档案相同），仍不是对象时按简写（bookList / init / chapterList / content）；
-    - bookSourceUrl 处理后不是字符串（1.1.1 的对象 / 数组、缺失）：`app import rejects source: bookSourceUrl`。
+    - String 字段是 list / dict：变成紧凑 JSON 文本；
+    - 数字 / 布尔按 App 转字符串；null 删除；
+    - header 是对象时保持对象不变，是数组时按 String 字段处理；
+    - 规则字段写成 JSON 字符串时解开，仍不是对象时按简写（bookList / init / chapterList / content）；
+    - bookSourceUrl 处理后不是字符串（缺失、null）：`app import rejects source: bookSourceUrl`。
     """
-    profile = _profile_for(version)
-    mode = profile.string_container_mode
     view: dict[str, Any] = copy.deepcopy(src) if isinstance(src, dict) else {}
 
-    _apply_string_fields(view, BOOK_SOURCE_STRING_FIELDS, mode)
+    _apply_string_fields(view, BOOK_SOURCE_STRING_FIELDS)
 
     if "header" in view:
         header = view["header"]
         if not isinstance(header, dict):
-            text = _lenient_string(header, mode)
+            text = _lenient_string(header)
             if text is None:
                 del view["header"]
             else:
@@ -562,7 +1036,7 @@ def app_decode_view(src: dict[str, Any], version: str | None = None) -> tuple[di
             del view[rule_key]
             continue
         rule = dict(rule)
-        _apply_string_fields(rule, fields, mode)
+        _apply_string_fields(rule, fields)
         if rule_key == "ruleContent" and "imageDecode" not in rule and "imageDecrypt" in rule:
             rule["imageDecode"] = rule["imageDecrypt"]
         view[rule_key] = rule
@@ -573,32 +1047,10 @@ def app_decode_view(src: dict[str, Any], version: str | None = None) -> tuple[di
 
 
 # ---------------------------------------------------------------------------
-# A3：CryptoJS（脚本文本由提取脚本生成，禁止手改）
+# CryptoJS（脚本文本由提取脚本生成，禁止手改）
 # ---------------------------------------------------------------------------
 
-APP_111_CRYPTOJS_POLYFILL = r"""
-var CryptoJS=(function(){
-    var B64={
-        encode:function(s){try{return btoa(unescape(encodeURIComponent(s)));}catch(e){return btoa(s);}},
-        decode:function(s){try{return decodeURIComponent(escape(atob(s)));}catch(e){return atob(s);}}
-    };
-    var _AES={
-        encrypt:function(msg,key){return B64.encode(typeof msg==='string'?msg:String(msg));},
-        decrypt:function(enc,key){var s=(typeof enc==='object'&&enc.toString)?enc.toString():String(enc);try{return B64.decode(s);}catch(e){return s;}}
-    };
-    var enc={Utf8:{stringify:function(w){return w;},parse:function(s){return s;}},Base64:B64};
-    return {
-        MD5:function(s){return md5(s);},
-        SHA256:function(s){return sha256(s);},
-        Base64:B64,
-        AES:{Pkcs7:_AES,CBC:_AES,ECB:_AES},
-        enc:enc,
-        lib:{CipherParams:function(o){this.ciphertext=o;this.toString=function(){return o;};}}
-    };
-})();
-"""
-
-APP_112_CRYPTOJS_BUILTIN = r"""
+APP_CRYPTOJS_BUILTIN = r"""
 (function (root) {
     if (typeof root.CryptoJS !== 'undefined') { return; }
 
@@ -1175,13 +1627,11 @@ APP_112_CRYPTOJS_BUILTIN = r"""
 """
 
 # 提取时已核对的摘要（UTF-8，LF；`""" + 换行` 之间的内容）。守卫 / 测试会重新计算。
-APP_111_CRYPTOJS_POLYFILL_SHA256 = "ea8845cabe04d8ebbe1fc4d1300b7e138ae72afc41624d7045b631939c443317"
-APP_112_CRYPTOJS_BUILTIN_SHA256 = "2e812c99be8f324c9f7030e2aa3ff80c324ac39a5ba61025ac9f5e89e9799b28"
+APP_CRYPTOJS_BUILTIN_SHA256 = "2e812c99be8f324c9f7030e2aa3ff80c324ac39a5ba61025ac9f5e89e9799b28"
 
 
-# 上面两个 r""" 字面量按文件格式首尾各带一个换行，真正的脚本去掉它们（与 Swift 多行字符串的内容一致）。
-APP_111_CRYPTOJS_POLYFILL = APP_111_CRYPTOJS_POLYFILL[1:-1]
-APP_112_CRYPTOJS_BUILTIN = APP_112_CRYPTOJS_BUILTIN[1:-1]
+# 上面的 r""" 字面量按文件格式首尾各带一个换行，真正的脚本去掉它们（与 Swift 多行字符串的内容一致）。
+APP_CRYPTOJS_BUILTIN = APP_CRYPTOJS_BUILTIN[1:-1]
 
 _CRYPTOJS_NAME = "CryptoJS"
 _CRYPTOJS_SELF_DEFINITION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -1203,25 +1653,12 @@ def cryptojs_self_defines(text: str) -> bool:
     return any(pattern.search(text) is not None for pattern in _CRYPTOJS_SELF_DEFINITION_PATTERNS)
 
 
-def app_js_setup_plan(js_lib: str, code: str, version: str | None = None) -> dict[str, bool]:
-    """JS 运行时在 java prelude 之后要装什么。
-
-    1.1.1：假 CryptoJS 无条件装在 jsLib 之前（`legacyCryptoJS`），builtin 两处都不装；
-    1.1.2：jsLib / 规则脚本文本引用 CryptoJS 且没有自定义时才装 builtin（全局已存在就不装由 builtin 自身保证）。
-    """
-    profile = _profile_for(version)
-    if profile.cryptojs_mode == "legacy-global":
-        return {
-            "appGlobals": True,
-            "legacyCryptoJS": True,
-            "cryptoJSBeforeJsLib": False,
-            "cryptoJSBeforeCode": False,
-        }
+def app_js_setup_plan(js_lib: str, code: str) -> dict[str, bool]:
+    """JS 运行时在 java prelude 之后要装什么：jsLib / 规则脚本引用 CryptoJS 且没有自定义时才装内置的（已存在就不装由脚本自身保证）。"""
     js_lib = js_lib or ""
     code = code or ""
     return {
         "appGlobals": True,
-        "legacyCryptoJS": False,
         "cryptoJSBeforeJsLib": cryptojs_references(js_lib) and not cryptojs_self_defines(js_lib),
         "cryptoJSBeforeCode": cryptojs_references(code) and not cryptojs_self_defines(code),
     }
@@ -1390,18 +1827,23 @@ def cryptojs_pbkdf2_hex(
         return "!pbkdf2 failed"
 
 
-# ---- App 全局函数（两档案都有：btoa / atob / md5 / sha256） ----
+# ---- App 全局函数（btoa / atob / md5 / sha256） ----
 
 def app_btoa(text: str) -> str:
-    """UTF-8 字节的 Base64。"""
-    return base64.b64encode(str(text).encode("utf-8")).decode("ascii")
+    """字符都不超过 0xFF 时按单字节编码，否则取 UTF-8 字节（JSEngine.webBtoa）。"""
+    raw = str(text)
+    data = raw.encode("latin-1") if all(ord(char) <= 0xFF for char in raw) else raw.encode("utf-8")
+    return base64.b64encode(data).decode("ascii")
 
 
 def app_atob(text: str) -> str:
-    """严格 Base64（必须补齐 `=`，不允许空白）→ 严格 UTF-8；任何失败都返回原文。"""
+    """返回单字节串；忽略空白、可省略 `=`；任何失败都返回原文（JSEngine.webAtob）。"""
     raw = str(text)
+    compact = "".join(raw.split())
+    if len(compact) % 4 > 1:
+        compact += "=" * (4 - len(compact) % 4)
     try:
-        return base64.b64decode(raw.encode("ascii"), validate=True).decode("utf-8")
+        return base64.b64decode(compact.encode("ascii"), validate=True).decode("latin-1")
     except (ValueError, UnicodeError):
         return raw
 
@@ -1445,36 +1887,6 @@ QUICKJS_APP_NATIVES_JS = r"""
   }
 
   // Strict UTF-8 (no overlongs, no surrogates, nothing above U+10FFFF); null when the bytes are not valid UTF-8.
-  function utf8Decode(bytes) {
-    var parts = [], units = [], i = 0, n = bytes.length;
-    function cont(index) { return index < n && (bytes[index] & 0xC0) === 0x80; }
-    while (i < n) {
-      var b = bytes[i++], cp;
-      if (b < 0x80) {
-        cp = b;
-      } else if (b >= 0xC2 && b <= 0xDF) {
-        if (!cont(i)) return null;
-        cp = ((b & 0x1F) << 6) | (bytes[i++] & 63);
-      } else if (b >= 0xE0 && b <= 0xEF) {
-        if (!cont(i) || !cont(i + 1)) return null;
-        cp = ((b & 0x0F) << 12) | ((bytes[i] & 63) << 6) | (bytes[i + 1] & 63);
-        i += 2;
-        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return null;
-      } else if (b >= 0xF0 && b <= 0xF4) {
-        if (!cont(i) || !cont(i + 1) || !cont(i + 2)) return null;
-        cp = ((b & 0x07) << 18) | ((bytes[i] & 63) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
-        i += 3;
-        if (cp < 0x10000 || cp > 0x10FFFF) return null;
-      } else {
-        return null;
-      }
-      if (cp >= 0x10000) { cp -= 0x10000; units.push(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023)); } else { units.push(cp); }
-      if (units.length >= 4096) { parts.push(String.fromCharCode.apply(null, units)); units = []; }
-    }
-    if (units.length) parts.push(String.fromCharCode.apply(null, units));
-    return parts.join('');
-  }
-
   var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   function b64Encode(bytes) {
     var out = [];
@@ -2074,13 +2486,22 @@ QUICKJS_APP_NATIVES_JS = r"""
     }
   }
 
-  // ---- App globals: btoa / atob / md5 / sha256 (UTF-8 semantics) ---------------------------------------------------
-  root.btoa = function (value) { return b64Encode(utf8Bytes(textOf(value))); };
+  // ---- App globals: btoa / atob / md5 / sha256 -------------------------------------------------------------------
+  // Web semantics on binary strings (JSEngine.webBtoa / webAtob); UTF-8 only when a character is above 0xFF.
+  root.btoa = function (value) {
+    var text = textOf(value), bytes = [], i;
+    for (i = 0; i < text.length && text.charCodeAt(i) <= 255; i++) bytes.push(text.charCodeAt(i));
+    return b64Encode(bytes.length === text.length ? bytes : utf8Bytes(text));
+  };
   root.atob = function (value) {
-    var raw = textOf(value), bytes = b64DecodeStrict(raw);
+    var raw = textOf(value), bytes, i, out;
+    var compact = raw.replace(/\s+/g, '');
+    while (compact.length % 4 > 1) compact += '=';
+    bytes = b64DecodeStrict(compact);
     if (bytes === null) return raw;
-    var decoded = utf8Decode(bytes);
-    return decoded === null ? raw : decoded;
+    out = '';
+    for (i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
   };
   root.md5 = function (value) { return toHex(md5(utf8Bytes(textOf(value)))); };
   root.sha256 = function (value) { return toHex(sha256(utf8Bytes(textOf(value)))); };
@@ -2102,162 +2523,61 @@ QUICKJS_APP_NATIVES_JS = r"""
 """
 
 # ---------------------------------------------------------------------------
-# 档案敏感度、结论、对比标签、分组 token
+# 结论
 # ---------------------------------------------------------------------------
 
-_CRYPTOJS_REMOTE_LOADER_RE = re.compile(r"eval\s*\([^;]{0,120}?java\.(?:ajax|get|cacheFile)\b|java\.importScript\s*\(")
-_INTERACTION_CALL_RE = re.compile(
-    r"\b(?:startBrowser|startBrowserAwait|startBrowserDp|showBrowser|showReadingBrowser|getVerificationCode)\s*\("
-)
+_LEGACY_STATUS_GROUPS = frozenset({
+    "✅ 验证通过", "✅验证通过", "⚠️ 抓取异常", "⚠️ 详情异常", "⚠️ 正文异常", "❌ 无法访问", "❌无法访问",
+})
 
 
-def _all_strings(value: Any) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for nested in value.values():
-            yield from _all_strings(nested)
-    elif isinstance(value, list):
-        for nested in value:
-            yield from _all_strings(nested)
+GROUP_SEPARATORS = r"[,;，；]"  # BookSourceService.bookSourceGroupNames
+STATUS_GROUPS = _LEGACY_STATUS_GROUPS | {"校验超时", "搜索链接规则为空", "发现规则为空"}
 
 
-def _has_json_container_string_field(src: dict[str, Any]) -> bool:
-    for field in BOOK_SOURCE_STRING_FIELDS:
-        if isinstance(src.get(field), (list, dict)):
-            return True
-    if isinstance(src.get("header"), list):
-        return True
-    for rule_key, fields in RULE_STRING_FIELDS.items():
-        if rule_key not in src:
-            continue
-        rule = _decode_rule_value(rule_key, src[rule_key])
-        if rule is None:
-            continue
-        if any(isinstance(rule.get(field), (list, dict)) for field in fields):
-            return True
-    return False
+def group_names(raw: Any) -> list[str]:
+    """BookSourceService.bookSourceGroupNames：拆成分组名，去空格、去空、去重，保持原顺序。"""
+    parts = re.split(GROUP_SEPARATORS, raw) if isinstance(raw, str) else []
+    return list(dict.fromkeys(part.strip() for part in parts if part.strip()))
 
 
-def app_profile_sensitivity(src: dict[str, Any]) -> list[str]:
-    """静态特征：两版 App 在这条书源上可能行为不同的原因。空列表 = 确定性代码路径上两版完全相同。"""
-    if not isinstance(src, dict):
-        return []
-    features: list[str] = []
-
-    raw_search = src.get("searchUrl")
-    if isinstance(raw_search, str):
-        trimmed = swift_trim_whitespaces(raw_search)
-        if trimmed.lower().startswith("@js:") and app111_extract_first_http_url(trimmed) is not None:
-            features.append("searchUrlJsLiteral")
-
-    texts = list(_all_strings(src))
-    if any(_CRYPTOJS_NAME in text or _CRYPTOJS_REMOTE_LOADER_RE.search(text) for text in texts):
-        features.append("cryptoJS")
-
-    if _has_json_container_string_field(src):
-        features.append("jsonStringField")
-
-    if any(_INTERACTION_CALL_RE.search(text) for text in texts):
-        features.append("interaction")
-    return features
+def is_validation_group(name: str) -> bool:
+    """校验写进来的状态分组（App `mergingValidationGroups` 会清掉的那些）。"""
+    return "失效" in name or name in STATUS_GROUPS
 
 
-_STATIC_INTERACTION_FIELDS = (
-    "searchUrl", "exploreUrl", "loginCheckJs", "ruleSearch", "ruleExplore",
-    "ruleBookInfo", "ruleToc", "ruleContent",
-)
+def without_validation_marks(source: dict[str, Any]) -> dict[str, Any]:
+    """R339（BookSourceService.removingValidationMarks）：去掉校验写进来的分组（含「失效」、「校验超时」、「…规则为空」）和 `// Error:` 注释块。
+    用户自己的分组和备注保留；没有这些内容时原样返回。"""
+    cleaned = source
+    groups = source.get("bookSourceGroup")
+    if isinstance(groups, str):
+        names = [part.strip() for part in re.split(GROUP_SEPARATORS, groups) if part.strip()]
+        kept = [name for name in names if not is_validation_group(name)]
+        if kept != names:
+            cleaned = {**cleaned, "bookSourceGroup": ",".join(kept)}
+    comment = source.get("bookSourceComment")
+    if isinstance(comment, str) and "// Error: " in comment:
+        blocks = [block for block in comment.split("\n\n") if not block.strip().startswith("// Error: ")]
+        cleaned = {**cleaned, "bookSourceComment": "\n\n".join(blocks).strip()}
+    return cleaned
 
 
-def static_interaction_kinds(src: dict[str, Any]) -> list[str]:
-    """`source_requires_interactive_verification` 命中的原因：getVerificationCode / openUrl / startBrowserAwait(loginCheckJs)。"""
-    if not isinstance(src, dict):
-        return []
-    script = "\n".join(text for field in _STATIC_INTERACTION_FIELDS for text in _all_strings(src.get(field))).lower()
-    kinds: list[str] = []
-    if re.search(r"\bgetverificationcode\s*\(", script):
-        kinds.append("getVerificationCode")
-    if re.search(r"\bopenurl\s*\(", script):
-        kinds.append("openUrl")
-    login_check = "\n".join(_all_strings(src.get("loginCheckJs"))).lower()
-    if re.search(r"\bstartbrowserawait\s*\(", login_check):
-        kinds.append("startBrowserAwait")
-    return kinds
+def app_verdict(detail: dict[str, Any], passed: bool) -> str:
+    """`"pass" | "readable" | "invalid" | "needsInteraction" | "needsAppCheck" | "timeout"`。
 
-
-def app_verdict(
-    detail: dict[str, Any],
-    passed: bool,
-    version: str | None = None,
-    src: dict[str, Any] | None = None,
-) -> str:
-    """`"pass" | "invalid" | "needsInteraction" | "timeout"`。
-
-    规则：passed → pass；failureReason 含 timeout → timeout；运行时记录到被拦下的交互、拦截之前没有真实失败、
-    且档案是 needsInteraction → needsInteraction；静态预判（interactive verification required）在 1.1.2 下，
-    原因是 getVerificationCode 或 loginCheckJs 里的 startBrowserAwait 时同样是 needsInteraction（openUrl App 不记录，仍是 invalid）。
-    静态原因取自 `detail["staticInteractionKinds"]`，缺省时由 `src` 重新推导。
+    `detail["discoveryFailure"]`（搜索到正文都通过、只有发现出错）→ readable，不算失败；passed → pass；failureReason 含 timeout → timeout；运行时记录到被拦下的交互、且拦截之前没有真实失败 → needsInteraction；
+    `detail["appOnlyReasons"]` 非空（电脑端无法得出与 App 相同的结论）→ needsAppCheck，不算通过也不算失效；其余 → invalid。
     """
+    if isinstance((detail or {}).get("discoveryFailure"), dict):
+        return "readable"
     if passed:
         return "pass"
-    profile = _profile_for(version)
     detail = detail or {}
-    reason = str(detail.get("failureReason") or "")
-    if "timeout" in reason.lower():
+    if "timeout" in str(detail.get("failureReason") or "").lower():
         return "timeout"
-    if profile.interaction_verdict == "needsInteraction":
-        if detail.get("suppressedInteractions") and not detail.get("failureBeforeInteraction"):
-            return "needsInteraction"
-        if reason == INTERACTIVE_VERIFICATION_REASON:
-            kinds = detail.get("staticInteractionKinds")
-            if kinds is None and src is not None:
-                kinds = static_interaction_kinds(src)
-            if any(kind in ("getVerificationCode", "startBrowserAwait") for kind in (kinds or [])):
-                return "needsInteraction"
+    if detail.get("suppressedInteractions") and not detail.get("failureBeforeInteraction"):
+        return "needsInteraction"
+    if detail.get("appOnlyReasons"):
+        return "needsAppCheck"
     return "invalid"
-
-
-_VERDICT_ZH = {
-    "pass": "可用",
-    "invalid": "失效",
-    "needsInteraction": "需要登录/验证",
-    "timeout": "超时",
-}
-
-
-def compatibility_label(v111: str, v112: str) -> str:
-    if v111 == "pass" and v112 == "pass":
-        return "两版均可用"
-    if v111 == "invalid" and v112 == "pass":
-        return "仅 1.1.2 可用"
-    if v111 == "pass" and v112 == "invalid":
-        return "1.1.1 可用、1.1.2 失效"
-    if v111 == "invalid" and v112 == "invalid":
-        return "两版均失效"
-    if v111 == "invalid" and v112 == "needsInteraction":
-        return "1.1.1 失效、1.1.2 需要登录/验证"
-    return f"1.1.1 {_VERDICT_ZH.get(v111, v111)} / 1.1.2 {_VERDICT_ZH.get(v112, v112)}"
-
-
-def current_validation_mmdd() -> str:
-    """与 validate_source_packages.current_validation_group_tag 相同：洛杉矶时区的 MMDD（DST 由系统时区库处理）。"""
-    try:
-        return datetime.now(ZoneInfo(VALIDATION_TIMEZONE_KEY)).strftime("%m%d")
-    except ZoneInfoNotFoundError:
-        return datetime.now().strftime("%m%d")
-
-
-def pass_group_tokens(
-    version: str, sensitive: bool, proven_on_111: bool | None, mmdd: str | None = None
-) -> list[str]:
-    """通过源写进 bookSourceGroup 的 token（调用方用 `",".join(...)`）。
-
-    1.1.1：`[MMDD]`。1.1.2：已在 1.1.1 验证通过或不是档案敏感源 → `[MMDD]`；否则 `[MMDD, "需1.1.2"]`。
-    mmdd 缺省时按洛杉矶时区取当天；VSP 传入自己的 `current_validation_group_tag()` 即可。
-    """
-    day = mmdd if mmdd is not None else current_validation_mmdd()
-    if normalize_app_version(version) == "1.1.1":
-        return [day]
-    if proven_on_111 is True or not sensitive:
-        return [day]
-    return [day, APP_112_ONLY_GROUP_TOKEN]

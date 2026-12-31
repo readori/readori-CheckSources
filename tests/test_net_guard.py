@@ -160,3 +160,69 @@ def test_network_policy_defaults_to_allowing_private_and_nests() -> None:
             assert net_guard.network_allows_private() is True
     finally:
         net_guard.set_network_policy(previous)
+
+
+def test_request_gate_sees_every_hop_before_it_is_sent_and_only_inside_its_scope() -> None:
+    """R326: the per-hop gate (a local server on 127.0.0.1; ``/a`` redirects to ``/b``, ``/b`` to ``/c``)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    served: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            served.append(self.path)
+            target = {"/a": "/b", "/b": "/c"}.get(self.path)
+            self.send_response(302 if target else 200)
+            if target:
+                self.send_header("Location", target)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    class Gate:
+        def __init__(self, refuse: str = "") -> None:
+            self.refuse, self.before, self.after = refuse, [], []
+
+        def before_hop(self, request) -> None:
+            path = "/" + request.url.split("/", 3)[3]
+            self.before.append(path)
+            if path == self.refuse:
+                raise OSError("refused by the gate")
+
+        def after_hop(self, request, response) -> None:
+            self.after.append(response.status_code)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    previous = net_guard.network_allows_private()
+    net_guard.set_network_policy(True)
+    try:
+        session_class = net_guard.guarded_session_class()
+        assert net_guard.active_request_gate() is None
+        gate = Gate()
+        with net_guard.request_gate_scope(gate) as entered:
+            assert entered is gate and net_guard.active_request_gate() is gate
+            with session_class() as session:  # the session is created inside the scope ...
+                assert session.get(base + "/a", timeout=5).text == "ok"
+        assert gate.before == ["/a", "/b", "/c"] and gate.after == [302, 302, 200] and served == ["/a", "/b", "/c"]
+        stopper = Gate(refuse="/b")
+        with session_class() as session:  # ... or before it: the gate belongs to the context, not to the session
+            with net_guard.request_gate_scope(stopper):
+                with pytest.raises(OSError, match="refused by the gate"):
+                    session.get(base + "/a", timeout=5)
+            assert served == ["/a", "/b", "/c", "/a"]  # the refused hop never left this machine
+            assert stopper.before == ["/a", "/b"] and stopper.after == [302]
+            assert net_guard.active_request_gate() is None
+            assert session.get(base + "/c", timeout=5).status_code == 200  # outside the scope nothing is gated
+        assert served[-1] == "/c" and stopper.before == ["/a", "/b"]
+    finally:
+        net_guard.set_network_policy(previous)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)

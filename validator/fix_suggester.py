@@ -10,7 +10,7 @@ Rules (see R146 spec section 4)::
 
     F1  domain migration / http->https     F5  lazy-loaded cover (data-src)
     F2  GBK / Big5 search charset          F6  missing nextTocUrl (paged TOC)
-    F3  missing User-Agent / Referer       F7  ad-text clean-up (replaceRegex)
+    F3  User-Agent / Referer               F7  ad-text clean-up (replaceRegex)
     F4  empty list -> candidate selector   F8  Cloudflare / human check (never auto-fixed)
 
 Mutual exclusion: F8 stops F3/F4 (and F2) for the stage it hit; F1 stops F2/F3.
@@ -30,7 +30,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
-from urllib.parse import quote, quote_plus, urljoin, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 try:  # package import (CLI / PyInstaller) or top-level import (scripts / tests)
     from . import app_profiles, source_edit  # type: ignore[attr-defined]
@@ -40,7 +40,6 @@ except ImportError:  # pragma: no cover - exercised only outside the package
 
 log = logging.getLogger(__name__)
 
-DEFAULT_APP_VERSION = app_profiles.DEFAULT_APP_VERSION
 ONLINE_PREVIEW_TIMEOUT = 45
 MAX_DELETE_RATIO = 0.30  # F7: refuse to apply when the clean-up removes more than 30% of the text
 REDIRECT_STATUSES = (301, 302, 307, 308)
@@ -304,10 +303,9 @@ def _collect_fetches(session: Any, events: list[dict]) -> list[_Fetch]:
 class _Ctx:
     """Everything the rules look at, computed once per ``suggest`` call."""
 
-    def __init__(self, src: dict[str, Any], session: Any, app_version: str | None, keep_source_url: bool) -> None:
+    def __init__(self, src: dict[str, Any], session: Any, keep_source_url: bool) -> None:
         self.src = src
         self.session = session
-        self.app_version = app_version or app_profiles.current_app_version()
         self.keep_source_url = keep_source_url
         self.events = _session_events(session)
         self.fetches = _collect_fetches(session, self.events)
@@ -444,7 +442,7 @@ def _fallback_rule_test(src: dict[str, Any], field_path: str, *, body: str, base
         return out
     out["kind"] = kind
     if kind == "urlList":
-        raw_values = vsp.legado_string_list_values(vsp.evaluate_rule(chosen, body, runtime, ctype))
+        raw_values = vsp.legado_string_list_values(vsp.evaluate_rule(chosen, body, runtime, ctype, scripts_receive_list=True))
         values = [vsp.resolve_url_preserving_options(v, base_url) for v in raw_values]
         out.update(ok=bool(values), values=values[:50], value=values[0] if values else "", count=len(values))
     elif kind == "content":
@@ -463,20 +461,18 @@ def _fallback_rule_test(src: dict[str, Any], field_path: str, *, body: str, base
 
 
 def _run_rule(src: dict[str, Any], field_path: str, *, body: str, base_url: str, rule: str | None = None,
-              item_index: int = 0, app_version: str | None = None,
+              item_index: int = 0,
               variables: dict[str, str] | None = None) -> dict[str, Any]:
     """Offline replay of one rule on a saved response; never raises, never touches the network."""
-    version = app_version or app_profiles.current_app_version()
     try:
-        with app_profiles.app_profile_scope(version):
-            tester = _load_rule_tester()
-            if tester is not None:
-                result = tester.test_rule(src, field_path, body=body, base_url=base_url, rule=rule,
-                                          item_index=item_index, app_version=version, variables=variables,
-                                          offline=True)
-                return _result_dict(result)
-            return _fallback_rule_test(src, field_path, body=body, base_url=base_url, rule=rule,
-                                       item_index=item_index, variables=variables)
+        tester = _load_rule_tester()
+        if tester is not None:
+            result = tester.test_rule(src, field_path, body=body, base_url=base_url, rule=rule,
+                                      item_index=item_index, variables=variables,
+                                      offline=True)
+            return _result_dict(result)
+        return _fallback_rule_test(src, field_path, body=body, base_url=base_url, rule=rule,
+                                   item_index=item_index, variables=variables)
     except Exception as exc:  # noqa: BLE001 - a broken rule must not break the suggester
         return {"ok": False, "field": field_path, "rule": rule or "", "kind": "", "values": [], "value": "",
                 "count": 0, "items_count": None, "elapsed_ms": None, "error": f"{type(exc).__name__}: {exc}",
@@ -563,16 +559,14 @@ def _replay_runtime(ctx: _Ctx, base_url: str) -> Any:
 def _eval_list(ctx: _Ctx, rule: str, body: str, base_url: str) -> list[str]:
     """Items of a list rule on a saved response (direct engine call, full item text, no network)."""
     vsp = _vsp()
-    with app_profiles.app_profile_scope(ctx.app_version):
-        return list(vsp.evaluate_book_list(rule, body, _replay_runtime(ctx, base_url)))
+    return list(vsp.evaluate_book_list(rule, body, _replay_runtime(ctx, base_url)))
 
 
 def _eval_on_item(ctx: _Ctx, rule: str, item: str, base_url: str) -> str:
     vsp = _vsp()
     ctype = "json" if vsp.is_json_content(item) else "html"
-    with app_profiles.app_profile_scope(ctx.app_version):
-        values = vsp.evaluate_rule(rule, item, _replay_runtime(ctx, base_url), ctype)
-        return vsp.legado_get_string_value(values).strip()
+    values = vsp.evaluate_rule(rule, item, _replay_runtime(ctx, base_url), ctype)
+    return vsp.legado_get_string_value(values).strip()
 
 
 def _source_root(src: dict[str, Any]) -> str:
@@ -906,7 +900,7 @@ def _f2(ctx: _Ctx, blocked_stages: set[str]) -> list[Suggestion]:
 
 
 # ---------------------------------------------------------------------------
-# F3 -- missing User-Agent / Referer
+# F3 -- User-Agent / Referer
 # ---------------------------------------------------------------------------
 
 def _parse_header(raw: Any) -> tuple[dict[str, str] | None, str]:
@@ -964,11 +958,11 @@ def _f3(ctx: _Ctx, blocked_stages: set[str]) -> list[Suggestion]:
     header, mode = _parse_header(raw_header)
     stage = (strong or weak)[0].stage or "search"
     if header is None:
-        title = "header 是脚本，请手动补 User-Agent"
+        title = "header 是脚本，请手动检查请求头"
         return [Suggestion(
             id="F3", code="F3", title=title,
-            reason="请求被拒绝（401/403/空响应）且浏览器头可通过，但 header 是脚本或无法解析，无法自动修改，"
-                   "请手动补 User-Agent（和详情/正文需要的 Referer）。",
+            reason="请求被拒绝（401/403/空响应），而 header 是脚本或无法解析，无法自动修改，"
+                   "请手动检查 User-Agent 和详情/正文需要的 Referer。",
             stage=stage, confidence="low", patch=[], preview_kind="none", apply_allowed=False)]
 
     new_header: dict[str, str] = {}
@@ -979,17 +973,16 @@ def _f3(ctx: _Ctx, blocked_stages: set[str]) -> list[Suggestion]:
         if fixed != key:
             renamed.append(f"{key}→{fixed}")
         new_header[fixed] = value
-    default_ua = vsp.DEFAULT_BROWSER_HEADERS["User-Agent"]
     notes: list[str] = []
     ua = new_header.get("User-Agent")
-    if ua is None or (strong and "mozilla" not in ua.lower()):
-        new_header["User-Agent"] = default_ua
-        notes.append("补浏览器 User-Agent")
+    if ua is not None and strong and "mozilla" not in ua.lower():  # without one the App names a desktop browser anyway
+        new_header["User-Agent"] = vsp.DEFAULT_BROWSER_HEADERS["User-Agent"]
+        notes.append("换成浏览器 User-Agent")
     if renamed:
         notes.append("规范键大小写（" + "、".join(renamed) + "）")
     forbidden_detail = [f for f in (strong + weak) if f.stage in ("info", "toc", "content") and f.status in (401, 403)]
     root = _source_root(ctx.src)
-    if forbidden_detail and root and "Referer" not in new_header:
+    if forbidden_detail and root and not new_header.get("Referer"):  # the App sends the source address unless the source sets one
         new_header["Referer"] = root
         notes.append("补 Referer")
     if new_header == header:
@@ -1003,7 +996,7 @@ def _f3(ctx: _Ctx, blocked_stages: set[str]) -> list[Suggestion]:
         id="F3", code="F3", title="请求头：" + "；".join(notes),
         reason=("同一地址第 1 次请求被拒绝（401/403/503 或错误页），换成浏览器默认请求头后第 2 次成功。"
                 if strong else
-                "请求被拒绝（403）或返回空内容，而书源 header 缺少 User-Agent / 键名大小写不对"
+                "请求被拒绝（403）或返回空内容，而书源 header 缺少 Referer / 键名大小写不对"
                 "（Legado 的 header 键区分大小写）。") + "补全后请重新校验。",
         stage=stage, confidence="high" if strong else "medium",
         patch=[{"op": "set", "path": "header", "old": old_value, "new": new_value}],
@@ -1343,7 +1336,7 @@ def _f6(ctx: _Ctx) -> list[Suggestion]:
             continue
         if not href or href.startswith("#") or href.lower().startswith("javascript:"):
             continue
-        resolved = urljoin(final_url, href)
+        resolved = app_profiles.join_url(final_url, href)
         if _bare_host(_host_of(resolved)) != page_host or resolved.rstrip("/") == final_url.rstrip("/"):
             continue
         links.append((text, href, resolved))
@@ -1361,7 +1354,7 @@ def _f6(ctx: _Ctx) -> list[Suggestion]:
         if options:
             selector = "select"
             for option in soup.find_all("option", value=True):
-                if urljoin(final_url, str(option.get("value"))) in options and option.parent is not None:
+                if app_profiles.join_url(final_url, str(option.get("value"))) in options and option.parent is not None:
                     loc = _node_locator(option.parent)
                     name = option.parent.get("name")
                     selector = (loc[1] if loc else f"select[name={name}]" if isinstance(name, str) and _css_ident(name)
@@ -1416,7 +1409,7 @@ def _full_content(ctx: _Ctx, pages: list[str]) -> tuple[str, bool]:
     rule = ctx.rule("ruleContent.content")
     if body and rule.strip():
         result = _run_rule(ctx.src, "ruleContent.content", body=body, base_url=final_url or ctx.runtime().base_url,
-                           rule=rule, app_version=ctx.app_version)
+                           rule=rule)
         text = result["values"][0] if result["values"] else ""
         if text.strip():
             return text, True
@@ -1490,14 +1483,13 @@ def _f7(ctx: _Ctx) -> list[Suggestion]:
 _RULE_ORDER = ("F8", "F1", "F1b", "F2", "F3", "F4", "F5", "F6", "F7")
 
 
-def suggest(src: dict[str, Any], session: Any, *, keep_source_url: bool = False,
-            app_version: str | None = None) -> list[Suggestion]:
+def suggest(src: dict[str, Any], session: Any, *, keep_source_url: bool = False) -> list[Suggestion]:
     """Repair suggestions for ``src`` (the current working source) given a finished debug ``session``.
 
     ``keep_source_url=True`` keeps ``bookSourceUrl`` out of the F1 patch (the primary key stays).
     Offline suggestions are replayed once here, so ``apply_allowed`` already reflects the preview.
     """
-    ctx = _Ctx(src, session, app_version, keep_source_url)
+    ctx = _Ctx(src, session, keep_source_url)
     if not ctx.events:
         return []
     results: list[Suggestion] = []
@@ -1527,7 +1519,7 @@ def suggest(src: dict[str, Any], session: Any, *, keep_source_url: bool = False,
         if suggestion.preview_kind != "offline" or not suggestion.patch:
             continue
         try:
-            outcome = preview(src, suggestion, session, online=False, app_version=ctx.app_version)
+            outcome = preview(src, suggestion, session, online=False)
             suggestion.apply_allowed = bool(outcome.get("apply_allowed"))
         except Exception:  # noqa: BLE001
             log.warning("offline preview of %s failed", suggestion.id, exc_info=True)
@@ -1557,8 +1549,7 @@ def _plain(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def preview(src: dict[str, Any], suggestion: Suggestion, session: Any, *, online: bool = False,
-            app_version: str = DEFAULT_APP_VERSION) -> dict[str, Any]:
+def preview(src: dict[str, Any], suggestion: Suggestion, session: Any, *, online: bool = False) -> dict[str, Any]:
     """Prove a suggestion: ``{"ok", "before", "after", "summary", "apply_allowed", "kind"}``.
 
     Offline kinds replay the saved response (``online`` is ignored).  Online kinds (F1/F2/F3)
@@ -1569,7 +1560,7 @@ def preview(src: dict[str, Any], suggestion: Suggestion, session: Any, *, online
     if not suggestion.patch or suggestion.preview_kind == "none":
         base.update(ok=False, summary="仅提示，无可应用的补丁")
         return base
-    ctx = _Ctx(src, session, app_version, False)
+    ctx = _Ctx(src, session, False)
     if suggestion.preview_kind == "online":
         return _preview_online(ctx, suggestion, base, online)
     handler = {"F4": _preview_f4, "F5": _preview_f5, "F6": _preview_f6, "F7": _preview_f7}.get(suggestion.code)
@@ -1591,8 +1582,8 @@ def _preview_f4(ctx: _Ctx, suggestion: Suggestion) -> dict[str, Any]:
         return {"ok": False, "summary": f"没有保存 {stage} 阶段的响应，无法离线重放"}
     base_url = final_url or ctx.runtime().base_url
     new_rule = suggestion.patch[0]["new"]
-    before = _run_rule(ctx.src, path, body=body, base_url=base_url, app_version=ctx.app_version)
-    after = _run_rule(ctx.src, path, body=body, base_url=base_url, rule=new_rule, app_version=ctx.app_version)
+    before = _run_rule(ctx.src, path, body=body, base_url=base_url)
+    after = _run_rule(ctx.src, path, body=body, base_url=base_url, rule=new_rule)
     count = int(after.get("items_count") or after.get("count") or 0)
     item_field = {"search": "ruleSearch.name", "explore": "ruleExplore.name", "toc": "ruleToc.chapterName"}.get(stage)
     first_item = ""
@@ -1600,7 +1591,7 @@ def _preview_f4(ctx: _Ctx, suggestion: Suggestion) -> dict[str, Any]:
     if item_field and count:
         patched = _patched(ctx.src, suggestion)
         if source_edit.get_path(patched, item_field):
-            item = _run_rule(patched, item_field, body=body, base_url=base_url, app_version=ctx.app_version)
+            item = _run_rule(patched, item_field, body=body, base_url=base_url)
             first_item = _plain(item.get("value"))
             if not first_item:
                 warnings.append("候选列表可用，但现有名称规则在首项上取不到值，应用后还需检查名称/链接规则")
@@ -1624,9 +1615,9 @@ def _preview_f5(ctx: _Ctx, suggestion: Suggestion) -> dict[str, Any]:
             rows.append({"path": path, "ok": False, "before": "", "after": "", "error": "没有保存响应"})
             all_ok = False
             continue
-        before = _run_rule(ctx.src, path, body=body, base_url=base_url, app_version=ctx.app_version)
+        before = _run_rule(ctx.src, path, body=body, base_url=base_url)
         patched = _patched(ctx.src, suggestion)
-        after = _run_rule(patched, path, body=body, base_url=base_url, rule=op["new"], app_version=ctx.app_version)
+        after = _run_rule(patched, path, body=body, base_url=base_url, rule=op["new"])
         value = _plain(after.get("value"))
         row_ok = bool(re.match(r"https?://", value, flags=re.I)) and not _is_placeholder(value)
         all_ok = all_ok and row_ok
@@ -1642,7 +1633,7 @@ def _preview_f6(ctx: _Ctx, suggestion: Suggestion) -> dict[str, Any]:
         return {"ok": False, "summary": "没有保存目录页响应，无法离线重放"}
     new_rule = suggestion.patch[0]["new"]
     result = _run_rule(ctx.src, "ruleToc.nextTocUrl", body=body, base_url=final_url or ctx.runtime().base_url,
-                       rule=new_rule, app_version=ctx.app_version)
+                       rule=new_rule)
     values = [v for v in result.get("values", []) if re.match(r"https?://", v, flags=re.I)]
     distinct = list(dict.fromkeys(values))
     ok = bool(distinct)
@@ -1662,24 +1653,23 @@ def _preview_f7(ctx: _Ctx, suggestion: Suggestion) -> dict[str, Any]:
     op = suggestion.patch[0]
     patterns = suggestion.meta.get("patterns") or []
     base_url = final_url or ctx.runtime().base_url
-    with app_profiles.app_profile_scope(ctx.app_version):
-        view, _err = app_profiles.app_decode_view(ctx.src)
-        runtime = vsp.make_runtime(view)
-        if suggestion.meta.get("target") == "replaceRegex":
-            text, _full = _full_content(ctx, pages)
-            if not text.strip():
-                return {"ok": False, "summary": "没有可用的正文，无法离线重放"}
-            before_text, after_text = vsp.apply_legado_content_replace_regex(text, op["new"], runtime)
-            hits = sum(len(re.findall(p, before_text, flags=re.I)) for p in patterns)
-        else:  # appended to the content rule: compare the full content evaluation
-            if not body:
-                return {"ok": False, "summary": "没有保存正文页响应，无法离线重放"}
-            runtime = vsp.RuleRuntime(**{**runtime.__dict__, "source_url": base_url, "base_url": base_url})
-            ctype = "json" if vsp.is_json_content(body) else "html"
-            old_rule = _plain(op.get("old"))
-            before_text = vsp.evaluate_content_rule_with_inline_replace_guard(old_rule, body, runtime, ctype)
-            after_text = vsp.evaluate_content_rule_with_inline_replace_guard(op["new"], body, runtime, ctype)
-            hits = sum(len(re.findall(p, before_text, flags=re.I)) for p in patterns)
+    view, _err = app_profiles.app_decode_view(ctx.src)
+    runtime = vsp.make_runtime(view)
+    if suggestion.meta.get("target") == "replaceRegex":
+        text, _full = _full_content(ctx, pages)
+        if not text.strip():
+            return {"ok": False, "summary": "没有可用的正文，无法离线重放"}
+        before_text, after_text = vsp.apply_legado_content_replace_regex(text, op["new"], runtime)
+        hits = sum(len(re.findall(p, before_text, flags=re.I)) for p in patterns)
+    else:  # appended to the content rule: compare the full content evaluation
+        if not body:
+            return {"ok": False, "summary": "没有保存正文页响应，无法离线重放"}
+        runtime = vsp.RuleRuntime(**{**runtime.__dict__, "source_url": base_url, "base_url": base_url})
+        ctype = "json" if vsp.is_json_content(body) else "html"
+        old_rule = _plain(op.get("old"))
+        before_text = vsp.evaluate_content_rule_with_inline_replace_guard(old_rule, body, runtime, ctype)
+        after_text = vsp.evaluate_content_rule_with_inline_replace_guard(op["new"], body, runtime, ctype)
+        hits = sum(len(re.findall(p, before_text, flags=re.I)) for p in patterns)
     before_len, after_len = len(before_text), len(after_text)
     deleted = max(before_len - after_len, 0)
     ratio = deleted / before_len if before_len else 0.0
@@ -1734,7 +1724,7 @@ def _preview_online(ctx: _Ctx, suggestion: Suggestion, base: dict[str, Any], onl
             raise debug_trace.DebugCancelled()
 
     try:
-        engine.debug_source(patched, key, on_event, app_version=ctx.app_version, timeout=ONLINE_PREVIEW_TIMEOUT)
+        engine.debug_source(patched, key, on_event, timeout=ONLINE_PREVIEW_TIMEOUT)
     except Exception as exc:  # noqa: BLE001
         base.update(ok=False, summary=f"在线预览失败：{type(exc).__name__}: {exc}", after={"errors": [str(exc)]})
         return base

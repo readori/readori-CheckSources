@@ -180,7 +180,7 @@ def test_r157_unsupported_source_types_are_own_class_excluded_from_the_headline(
         "results": [
             legado_entry("http://ok.test", True),
             legado_entry("http://gap.test", True),
-            legado_entry("http://kgbook.test", True),
+            legado_entry("http://sample-t.test", True),
             legado_entry("http://lanzou.test", True),
             legado_entry("http://typed.test", True),
             legado_entry("http://tls.test", True),
@@ -191,7 +191,7 @@ def test_r157_unsupported_source_types_are_own_class_excluded_from_the_headline(
         "results": [
             readori_entry("http://ok.test", True),
             readori_entry("http://gap.test", False),
-            readori_entry("http://kgbook.test", False, failureReason="content rule empty", appVerdict="invalid"),
+            readori_entry("http://sample-t.test", False, failureReason="content rule empty", appVerdict="invalid"),
             readori_entry("http://lanzou.test", False, failureReason="download-only source"),
             readori_entry("http://typed.test", False, failureReason="detail failed", bookSourceType=3),
             readori_entry("http://tls.test", False, failureReason="network error: tls"),
@@ -201,7 +201,7 @@ def test_r157_unsupported_source_types_are_own_class_excluded_from_the_headline(
     classes = {item["bookSourceUrl"]: item["readoriFailureClass"] for item in parity["legadoOnly"]}
     assert classes == {
         "http://gap.test": "rule",
-        "http://kgbook.test": "unsupportedSourceType",
+        "http://sample-t.test": "unsupportedSourceType",
         "http://lanzou.test": "unsupportedSourceType",
         "http://typed.test": "unsupportedSourceType",
         "http://tls.test": "legadoInsecureTls",
@@ -632,12 +632,12 @@ def test_prepare_sources_cli(tmp_path: Path) -> None:
     assert ps.main(["--input", str(tmp_path / "missing.json"), "--output", str(tmp_path / "x.json")]) == 2
 
 
-def test_smoke_sample_is_a_small_real_package() -> None:
+def test_smoke_sample_is_a_small_fictional_package() -> None:
     smoke = json.loads((REFERENCE_DIR / "samples" / "smoke.json").read_text(encoding="utf-8"))
     assert 5 <= len(smoke) <= 10
     urls = [item["bookSourceUrl"] for item in smoke]
     assert len(set(urls)) == len(urls)
-    assert all(url.startswith(("http://", "https://")) for url in urls)
+    assert all(url.endswith(".example.test") for url in urls)  # the repository is public: no real site in it
     assert all(item.get("searchUrl") for item in smoke)
     assert len(ps.prepare(ps.extract_sources(smoke))) == len(smoke)
     raw = (REFERENCE_DIR / "samples" / "smoke.json").read_bytes()
@@ -970,10 +970,8 @@ def test_workflow_static_contract_and_injection_hygiene() -> None:
         "concurrency:",
         "timeout_seconds:",
         "limit:",
-        "app_version:",
         'default: "legado_reference/samples/smoke.json"',
         'default: "master"',
-        'default: "1.1.1"',
         "runs-on: ubuntu-latest",
         "timeout-minutes: 300",
         "contents: read",
@@ -993,7 +991,6 @@ def test_workflow_static_contract_and_injection_hygiene() -> None:
         "checksources/validator/validate_source_packages.py",
         "--pipeline staged",
         "--no-mirror",
-        "--app-version",
         "$GITHUB_STEP_SUMMARY",
         "--max-filesize",
         "--proto '=https'",
@@ -1016,8 +1013,7 @@ def test_workflow_parses_as_yaml_without_inline_expressions_in_run_blocks() -> N
     assert document["name"] == "Readori Legado Reference"
     trigger = document.get("on", document.get(True))
     inputs = trigger["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"sources_url", "sources_path", "legado_ref", "concurrency", "timeout_seconds", "limit", "app_version"}
-    assert inputs["app_version"]["default"] == "1.1.1"
+    assert set(inputs) == {"sources_url", "sources_path", "legado_ref", "concurrency", "timeout_seconds", "limit"}
     job = document["jobs"]["reference"]
     assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 300
     assert document["permissions"] == {"contents": "read"}

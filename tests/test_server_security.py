@@ -337,7 +337,7 @@ def test_body_limit_middleware_rejects_declared_oversize_without_reading() -> No
 
 def _run_single_job(service: "server.ValidationService", sources: list[dict], job_id: str = "ssrf-job") -> dict:
     groups = server.prepare_source_groups(sources)
-    service.store.create_job(job_id, groups, {"rounds": 1, "min_pass_rounds": 1, "profile": "device"}, "t.json")
+    service.store.create_job(job_id, groups, {"rounds": 1, "min_pass_rounds": 1}, "t.json")
     assert service.submit(job_id)
     return _wait_for_status(service, job_id, {"completed", "failed", "cancelled"})
 
@@ -421,7 +421,7 @@ def test_cancel_of_a_queued_job_takes_effect_immediately_and_sticks(monkeypatch,
     try:
         first = server.prepare_source_groups([_source("https://first.example", "first")])
         second = server.prepare_source_groups([_source("https://second.example", "second")])
-        config = {"rounds": 1, "min_pass_rounds": 1, "profile": "device"}
+        config = {"rounds": 1, "min_pass_rounds": 1}
         service.store.create_job("first", first, config, "1.json")
         service.store.create_job("second", second, config, "2.json")
         assert service.submit("first")

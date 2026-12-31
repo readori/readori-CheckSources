@@ -19,18 +19,28 @@ should pass the resolved address they validated to the HTTP client, and must
 re-run the check on every redirect hop.  The validation engine does both: see
 ``guarded_session_class`` (per-hop check + connection pinned to a validated
 address) and ``network_policy_scope`` / ``set_network_policy`` (R145b).
+
+R326: ``request_gate_scope`` installs a per-hop hook for the calling context only (the "make a source from a URL"
+tool uses it to stay on one site, count and pace every request and stop on cancel).  Nothing changes outside the scope.
 """
 
 from __future__ import annotations
 
+import re
 import contextlib
 import contextvars
+import functools
 import ipaddress
 import os
 import socket
 import threading
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import urlsplit
+
+try:
+    from . import app_profiles  # type: ignore[attr-defined]
+except ImportError:
+    import app_profiles  # type: ignore[no-redef]
 
 ALLOW_PRIVATE_ENV = "READORI_VALIDATOR_ALLOW_PRIVATE_NETWORK"
 DEFAULT_SCHEMES = ("http", "https")
@@ -299,6 +309,36 @@ def network_policy_scope(allow_private: bool) -> Iterator[None]:
         _scoped_allow_private.reset(token)
 
 
+# ---------------------------------------------------------------------------
+# R326: per-hop request gate (context scoped).
+# ---------------------------------------------------------------------------
+# A gate is any object with ``before_hop(request)`` and ``after_hop(request, response)``.  GuardedHTTPAdapter.send
+# calls ``before_hop`` for the first request and for every redirect hop BEFORE anything is sent (raising there means
+# the hop never leaves this machine), and ``after_hop`` once the response headers are in (the body is not read yet,
+# so the gate may refuse or cap it).  The gate lives in a ContextVar: only code running inside
+# ``request_gate_scope`` sees it; other jobs, threads and the batch validator are untouched.  Threads started from the
+# scope must bind the context (``contextvars.copy_context().run``), like ``network_policy_scope``.
+
+_request_gate: contextvars.ContextVar[Any | None] = contextvars.ContextVar("readori_net_request_gate", default=None)
+
+
+def active_request_gate() -> Any | None:
+    """The gate of the calling context, or ``None`` (the normal case)."""
+
+    return _request_gate.get()
+
+
+@contextlib.contextmanager
+def request_gate_scope(gate: Any) -> Iterator[Any]:
+    """Route every hop of every guarded session used in this context through ``gate``."""
+
+    token = _request_gate.set(gate)
+    try:
+        yield gate
+    finally:
+        _request_gate.reset(token)
+
+
 def resolve_public_addresses(
     host: str,
     *,
@@ -343,6 +383,7 @@ def _build_guarded_classes() -> dict[str, Any]:
     from requests.utils import select_proxy
     from urllib3 import connectionpool
     from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+    from urllib3.util import SKIP_HEADER
 
     class _PinnedConnectionMixin:
         """Dial a validated address instead of re-resolving the name (TLS name / Host header stay unchanged)."""
@@ -396,7 +437,26 @@ def _build_guarded_classes() -> dict[str, Any]:
                     raise requests.exceptions.ConnectionError(
                         BlockedAddressError(request.url, reason), request=request
                     )
-            return super().send(request, *args, **kwargs)
+            gate = _request_gate.get()
+            if gate is None:
+                return super().send(request, *args, **kwargs)
+            # R326: the gate decides before the hop is sent; requests re-enters here for every redirect.
+            gate.before_hop(request)
+            # R330: a gate may offer ``exchange(request, send)`` to choose how the hop is carried out (the maker reads
+            # through the browser window the user verified).  Without it the request goes out as usual.
+            exchange = getattr(gate, "exchange", None)
+            direct = functools.partial(super().send, request, *args, **kwargs)
+            response = direct() if exchange is None else exchange(request, direct)
+            try:
+                gate.after_hop(request, response)
+            except BaseException:
+                response.close()
+                raise
+            return response
+
+    # URLSession ends a header value at the first character beyond Latin-1 (measured on a Mac); http.client raises there.  It matters for
+    # the Referer: many sources write a mark or a Chinese word behind their address to tell it from another one of the same site.
+    _APPLE_HEADER_VALUE = re.compile("[\\x00-\\xff]*")
 
     class GuardedSession(requests.Session):
         """requests.Session whose every hop obeys the active network policy."""
@@ -406,6 +466,22 @@ def _build_guarded_classes() -> dict[str, Any]:
             adapter = GuardedHTTPAdapter()
             self.mount("http://", adapter)
             self.mount("https://", adapter)
+            self.headers["User-Agent"] = app_profiles.APP_DEFAULT_USER_AGENT  # not "python-requests/…"
+
+        def prepare_request(self, request: Any) -> Any:
+            """A source that sets User-Agent to "null" wants none sent (Legado HttpHelper; App BookSourceWebUserAgent.omitIfRequested)."""
+            prepared = super().prepare_request(request)
+            for name, value in list(prepared.headers.items()):
+                if isinstance(value, str):
+                    prepared.headers[name] = _APPLE_HEADER_VALUE.match(value).group()
+            if prepared.headers.get("User-Agent") == "null":
+                prepared.headers["User-Agent"] = SKIP_HEADER
+            return prepared
+
+        def get_redirect_target(self, resp: Any) -> str | None:
+            """requests would join a relative `Location` with `urljoin`, which loses the empty segments of `https://proxy/https://site/…`."""
+            target = super().get_redirect_target(resp)
+            return app_profiles.join_url(resp.url, target) if target and not target.startswith("//") else target
 
     return {"GuardedSession": GuardedSession, "GuardedHTTPAdapter": GuardedHTTPAdapter}
 

@@ -131,7 +131,7 @@ install_os_dependencies() {
 
 bootstrap_minimal_runtime_files() {
   # Every module server/debug_api.py imports must be here, or the service cannot start (R146).
-  local runtime_modules="__init__ validate_source_packages app_profiles net_guard debug_trace debug_engine rule_tester fix_suggester source_edit"
+  local runtime_modules="__init__ validate_source_packages app_profiles net_guard debug_trace debug_engine rule_tester fix_suggester source_edit icu_regex app_xpath"
   local module missing=0
   for module in $runtime_modules; do
     [ -f "$SOURCE_ROOT/validator/$module.py" ] || missing=1
@@ -258,7 +258,9 @@ create_virtualenv() {
     "$INSTALL_DIR/validator/debug_engine.py" \
     "$INSTALL_DIR/validator/rule_tester.py" \
     "$INSTALL_DIR/validator/fix_suggester.py" \
-    "$INSTALL_DIR/validator/source_edit.py"
+    "$INSTALL_DIR/validator/source_edit.py" \
+    "$INSTALL_DIR/validator/icu_regex.py" \
+    "$INSTALL_DIR/validator/app_xpath.py"
 }
 
 existing_api_key_line() {

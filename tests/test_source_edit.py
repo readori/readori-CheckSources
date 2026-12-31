@@ -420,10 +420,10 @@ def test_fix_report_schema_and_fields() -> None:
     doc.after_result = {"verdict": "pass", "failureReason": "", "stages": {"search": True, "toc": True},
                         "responseTimeMs": 900}
     now = _la(2026, 10, 18, 10, 0)
-    report = se.build_fix_report([doc], app_version="1.1.1", now=now)
+    report = se.build_fix_report([doc], now=now)
     assert report["schema"] == "readori.fix-report/1"
     assert report["generatedAt"] == "2026-10-18T10:00:00-07:00"
-    assert report["appVersion"] == "1.1.1"
+    assert report["appVersion"] == se.app_profiles.APP_VERSION
     assert report["tool"] == "readori-source-validator R146"
     (entry,) = report["sources"]
     assert entry["bookSourceUrl"] == "https://new.example.com"

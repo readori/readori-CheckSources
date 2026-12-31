@@ -1,6 +1,9 @@
 # Runtime dependencies for the standalone validator.
 -r requirements-validate-sources.txt
 
+# Desktop window (Windows only; needs the WebView2 runtime). Without it the tool opens the classic tkinter window.
+pywebview==6.2.1; sys_platform == "win32"
+
 # Optional only when building Windows executables:
 # pyinstaller
 

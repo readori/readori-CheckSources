@@ -133,45 +133,31 @@ def _both(**overrides: Any) -> dict[str, Any]:
     return _src(**fields)
 
 
-def test_task2_search_passes_and_discovery_passes(monkeypatch) -> None:
-    fetch = install(monkeypatch, {f"{BASE}/explore": LIST.format(n=7)}, default=LIST.format(n=1))
-    urls, _base, runtime = _candidates(_both())
-    assert urls == [f"{BASE}/book/1"]  # the search candidate stays the validated one
-    assert (runtime.variables or {}).get("__exploreFailed") is None
-    assert fetch.urls.count(f"{BASE}/explore") == 1  # discovery ran (App doCheckSource 2342-2392)
-
-
-def test_task2_search_passes_but_discovery_returns_no_book_fails_the_source(monkeypatch) -> None:
-    """App BookSourceValidator.swift:2373: `发现失效` is a failure group even when search works."""
-    install(monkeypatch, {f"{BASE}/explore": EMPTY}, default=LIST.format(n=1))
-    urls, _base, runtime = _candidates(_both())
+def test_task2_a_passing_search_does_not_open_the_discovery_yet(monkeypatch) -> None:
+    """R339: the discovery comes after the search book was read, so the quick scan and the entry stage never ask for it."""
+    fetch = install(monkeypatch, {f"{BASE}/explore": EMPTY}, default=LIST.format(n=1))
+    urls, _base, _runtime = _candidates(_both())
     assert urls == [f"{BASE}/book/1"]
-    assert (runtime.variables or {}).get("__exploreFailed") == "1"
-    install(monkeypatch, {f"{BASE}/explore": EMPTY}, default=LIST.format(n=1))
-    passed, seed, detail = vsp.quick_scan_single_source(_both())
-    assert not passed and seed is None
-    assert detail["failureReason"] == "explore failed" and detail["failureGroup"] == "发现失效"
-    install(monkeypatch, {f"{BASE}/explore": EMPTY}, default=LIST.format(n=1))
+    passed, seed, _detail = vsp.quick_scan_single_source(_both())
+    assert passed and seed is not None
+    assert f"{BASE}/explore" not in fetch.urls
+
+
+@pytest.mark.parametrize("page", [EMPTY, ("<html><body>oops</body></html>", f"{BASE}/explore", 500)])
+def test_task2_a_failing_search_book_fails_the_source_before_the_discovery(monkeypatch, page: Any) -> None:
+    fetch = install(monkeypatch, {f"{BASE}/explore": page}, default=LIST.format(n=1))
     outcome, record, detail = vsp.validate_single_source(_both())
-    assert not outcome.passed and record is None
-    assert detail["failureReason"] == "explore failed" and detail["failureGroup"] == "发现失效"
-    assert de.failure_group_zh(detail["failureReason"]) == "发现失效"
-    assert app_profiles.app_verdict(detail, False, "1.1.1") == "invalid"
-
-
-def test_task2_discovery_http_error_also_fails(monkeypatch) -> None:
-    install(monkeypatch, {f"{BASE}/explore": ("<html><body>oops</body></html>", f"{BASE}/explore", 500)}, default=LIST.format(n=1))
-    _urls, _base, runtime = _candidates(_both())
-    assert (runtime.variables or {}).get("__exploreFailed") == "1"
+    assert not outcome.passed and record is None and "discoveryFailure" not in detail
+    assert app_profiles.app_verdict(detail, False) == "invalid" and f"{BASE}/explore" not in fetch.urls
 
 
 def test_task2_link_less_category_list_is_only_an_info_label(monkeypatch) -> None:
     """App 2391: a category list without any link is `发现规则为空` (not a failure group)."""
     install(monkeypatch, default=LIST.format(n=1))
     src = _both(exploreUrl="分类::")
-    urls, _base, runtime = _candidates(src)
-    assert urls == [f"{BASE}/book/1"]
-    assert (runtime.variables or {}).get("__exploreFailed") is None
+    runtime = vsp.make_runtime(src)
+    urls, _base = vsp.fetch_book_candidates(requests.Session(), src, runtime, modes=("explore",))
+    assert urls == [] and runtime.explore_link_empty
 
 
 def test_task2_discovery_does_not_replace_the_search_candidates_rule_variables(monkeypatch) -> None:
@@ -198,10 +184,10 @@ def test_task2_discovery_only_source_is_judged_by_its_discovery(monkeypatch) -> 
     explore_only = _src(exploreUrl=f"分类::{BASE}/explore", ruleExplore=dict(RULES))
     install(monkeypatch, {f"{BASE}/explore": LIST.format(n=7)})
     urls, _base, runtime = _candidates(explore_only)
-    assert urls == [f"{BASE}/book/7"] and (runtime.variables or {}).get("__exploreFailed") is None
+    assert urls == [f"{BASE}/book/7"]
     install(monkeypatch, {f"{BASE}/explore": EMPTY})
     urls, _base, runtime = _candidates(explore_only)
-    assert urls == [] and (runtime.variables or {}).get("__exploreFailed") is None  # plain "no result", not the new flag
+    assert urls == [] and not runtime.explore_link_empty
 
 
 def test_task2_debug_stage_filters_still_run_a_single_entry(monkeypatch) -> None:
@@ -210,7 +196,6 @@ def test_task2_debug_stage_filters_still_run_a_single_entry(monkeypatch) -> None
     runtime = vsp.make_runtime(src)
     urls, _base = vsp.fetch_book_candidates(requests.Session(), src, runtime, keywords=["x"], modes=("search",))
     assert urls and all("/explore" not in u for u in fetch.urls)
-    assert (runtime.variables or {}).get("__exploreFailed") is None
 
 
 # ----------------------------------------------------------------------------------------------- 3  aggregation
@@ -430,7 +415,7 @@ def test_task5_report_summary_records_abandoned_workers(clean_abandoned) -> None
     thread = _blocked_thread(clean_abandoned)
     vsp.note_abandoned_workers([thread])
     outcome = vsp._StagedOutcome(
-        version="1.1.1", urls=[], groups={}, max_workers=4, quick_timeout=5, source_timeout=5, rounds=1, min_pass_rounds=1,
+        urls=[], groups={}, max_workers=4, quick_timeout=5, source_timeout=5, rounds=1, min_pass_rounds=1,
         quick_passed=set(), full_passed=set(), all_details={}, best_records={}, pass_counts={}, final_urls=set(),
     )
     report, _passed = vsp._finalize_staged(outcome, 0)
@@ -573,7 +558,7 @@ def test_cancel_before_validate_one_starts(site: SimpleNamespace) -> None:
     controller.cancel()
     fixture_site.REQUEST_LOG.clear()
     with pytest.raises(debug_trace.DebugCancelled):
-        de.validate_one(copy.deepcopy(site.sources["good"]), app_version="1.1.1", controller=controller)
+        de.validate_one(copy.deepcopy(site.sources["good"]), controller=controller)
     assert fixture_site.REQUEST_LOG == []
 
 
@@ -589,7 +574,7 @@ def test_cancel_between_stages(monkeypatch, site: SimpleNamespace) -> None:
     monkeypatch.setattr(vsp, "quick_scan_group", cancel_after_quick_scan)
     fixture_site.REQUEST_LOG.clear()
     with pytest.raises(debug_trace.DebugCancelled):
-        de.validate_one(copy.deepcopy(site.sources["good"]), app_version="1.1.1", controller=controller)
+        de.validate_one(copy.deepcopy(site.sources["good"]), controller=controller)
     assert any(entry["path"].startswith("/search") for entry in fixture_site.REQUEST_LOG)
     assert not any(entry["path"].startswith("/book") for entry in fixture_site.REQUEST_LOG)  # full chain never started
 
@@ -608,7 +593,7 @@ def test_cancel_between_requests_without_a_trace_session(monkeypatch, site: Simp
     monkeypatch.setattr(vsp, "fetch_text", cancel_on_first_request)
     fixture_site.REQUEST_LOG.clear()
     with pytest.raises(debug_trace.DebugCancelled):
-        de.validate_one(copy.deepcopy(site.sources["good"]), app_version="1.1.1", controller=controller)
+        de.validate_one(copy.deepcopy(site.sources["good"]), controller=controller)
     assert not any(entry["path"].startswith("/book") for entry in fixture_site.REQUEST_LOG)
 
 
@@ -625,19 +610,19 @@ def test_cancel_between_the_two_compare_runs(monkeypatch, site: SimpleNamespace)
 
     monkeypatch.setattr(de, "validate_one", validate_then_cancel)
     with pytest.raises(debug_trace.DebugCancelled):
-        de.compare_sources(copy.deepcopy(site.sources["good"]), copy.deepcopy(site.sources["good"]), app_version="1.1.1",
+        de.compare_sources(copy.deepcopy(site.sources["good"]), copy.deepcopy(site.sources["good"]),
                            controller=controller)
     assert runs["count"] == 1  # the edited source is never validated after the stop
 
 
 def test_without_cancel_validate_one_and_compare_are_unchanged(site: SimpleNamespace) -> None:
     controller = de.DebugController()
-    plain = de.validate_one(copy.deepcopy(site.sources["good"]), app_version="1.1.1")
-    with_controller = de.validate_one(copy.deepcopy(site.sources["good"]), app_version="1.1.1", controller=controller)
+    plain = de.validate_one(copy.deepcopy(site.sources["good"]))
+    with_controller = de.validate_one(copy.deepcopy(site.sources["good"]), controller=controller)
     assert plain["passed"] and with_controller["passed"] and plain["stages"] == with_controller["stages"]
-    session = de.DebugSession(app_version="1.1.1", controller=de.DebugController())
-    traced = de.validate_one(copy.deepcopy(site.sources["good"]), app_version="1.1.1", trace=session)
+    session = de.DebugSession(controller=de.DebugController())
+    traced = de.validate_one(copy.deepcopy(site.sources["good"]), trace=session)
     assert traced["passed"] and session.events[-1]["kind"] == "verdict"
     comparison = de.compare_sources(copy.deepcopy(site.sources["toc_broken"]), copy.deepcopy(site.sources["good"]),
-                                    app_version="1.1.1", controller=controller)
+                                    controller=controller)
     assert comparison["changed"] and comparison["after"]["passed"] and not comparison["before"]["passed"]

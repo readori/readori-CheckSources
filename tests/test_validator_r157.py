@@ -1,10 +1,10 @@
 """R157: validator emulation gaps found by the remaining Legado-only rule rows (offline; patched fetches and synthetic pages only).
 
-Validator-only fixes (both App profiles): searchExplore G1 (`<js>` segments + `||` precedence), G2 (`java.getString(rule, bool)`),
+Validator-only fixes: searchExplore G1 (`<js>` segments + `||` precedence), G2 (`java.getString(rule, bool)`),
 G3 (`sel[a:b]` list range), G4 (crypto routing incl. jsLib / source comment, randomUUID, `java.put` list, JSON Content-Type,
 HTML4 unescape), G5 (explore search-rule fallback pre-check); tocContent A, D, E, F, G, K, C; js G2 / G3 (replay + frozen clock),
 G7 (`data:` carrier), baidu (raw bytes + `bodyBase64`).
-Profile 1.1.2 only (mirrors the Swift package E1): H, B, J, Jsoup shim extras, list helpers, getElements JSON objects,
+Mirrors the App: H, B, J, Jsoup shim extras, list helpers, getElements JSON objects,
 `##` on JS rules, empty volume body; plus I (no static interaction pre-verdict).
 """
 from __future__ import annotations
@@ -47,29 +47,6 @@ def _runtime(src: dict[str, Any] | None = None) -> vsp.RuleRuntime:
 
 def _plain(items: list[str]) -> list[str]:
     return [re.sub(r"<[^>]+>", "", item).strip() for item in items]
-
-
-# ------------------------------------------------------------------------------------------------ profile flags
-
-NEW_FLAGS = (
-    "search_item_fields_visible_to_book_url",
-    "chapter_put_reaches_content",
-    "js_chapter_url_empty_no_literal_fallback",
-    "jsoup_shim_extras",
-    "js_list_helpers_non_enumerable",
-    "js_get_elements_json_objects",
-    "js_rule_replace_suffix",
-    "validation_content_sample_skips_volumes",
-    "interaction_runtime_verdict_only",
-)
-
-
-@pytest.mark.parametrize("flag", NEW_FLAGS)
-def test_new_profile_flags_are_off_for_1_1_1_and_on_for_1_1_2(flag: str) -> None:
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert getattr(app_profiles.current_app_profile(), flag) is False
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert getattr(app_profiles.current_app_profile(), flag) is True
 
 
 # --------------------------------------------------------------------------- searchExplore G4: crypto engine routing
@@ -241,48 +218,39 @@ def test_g1_an_or_operator_inside_the_js_code_is_not_the_rule_operator() -> None
 
 @needs_quickjs
 def test_g1_or_precedence_is_inside_the_selector_segment_and_the_js_tail_sees_the_whole_list() -> None:
-    """jjwxc channel: `A||B\n<js>..</js>` - `||` picks the first non-empty branch, then ONE js over that list."""
+    """sample-a channel: `A||B\n<js>..</js>` - `||` picks the first non-empty branch, then ONE js over that list."""
     html = '<ul><li class="b">1</li><li class="b">2</li></ul>'
     rule = ".nope||.b\n<js>result.toArray().map(function (e) { return '<i>' + e.text() + '</i>'; })</js>"
-    with app_profiles.app_profile_scope("1.1.2"):
-        items = vsp.evaluate_book_list(rule, html, _runtime())
+    items = vsp.evaluate_book_list(rule, html, _runtime())
     assert _plain(items) == ["1", "2"]
 
 
 @needs_quickjs
 def test_g1_selector_js_selector_chain_runs_each_stage_on_the_previous_stage_result() -> None:
-    """ndlib: JS -> `a||b` rule -> JS."""
+    """sample-b: JS -> `a||b` rule -> JS."""
     html = "<x/>"
     rule = (
         "<js>JSON.stringify({a: {items: [1, 2, 3]}})</js>\n$.b.items[*]||$.a.items[*]\n"
         "<js>result.toArray().map(function (v) { return 'n' + v; })</js>"
     )
-    with app_profiles.app_profile_scope("1.1.2"):
-        items = vsp.evaluate_book_list(rule, html, _runtime())
+    items = vsp.evaluate_book_list(rule, html, _runtime())
     assert [str(i) for i in items] == ["n1", "n2", "n3"]
 
 
 @needs_quickjs
-def test_g1_a_trailing_js_segment_runs_once_on_the_whole_list_only_on_1_1_2() -> None:
-    """App 1.1.1 RuleType `.combine` evaluates `selector<js>` per item (`result` = the item string); Legado / 1.1.2 once on the list."""
+def test_g1_a_trailing_js_segment_runs_once_on_the_whole_list() -> None:
+    """`selector<js>` runs once on the whole list, like Legado."""
     html = '<ul><li class="b">aa</li><li class="b">bbb</li></ul>'
     rule = ".b<js>String(result.length)</js>"
-    with app_profiles.app_profile_scope("1.1.2"):
-        # `result` is the list (2 items): ONE script run -> one string -> one item
-        assert vsp.evaluate_book_list(rule, html, _runtime()) == ["2"]
-    with app_profiles.app_profile_scope("1.1.1"):
-        # per item: `result` is the item's outer HTML string, so there is one result per list item
-        per_item = vsp.evaluate_book_list(rule, html, _runtime())
-        assert per_item == [str(len('<li class="b">aa</li>')), str(len('<li class="b">bbb</li>'))]
+    # `result` is the list (2 items): ONE script run -> one string -> one item
+    assert vsp.evaluate_book_list(rule, html, _runtime()) == ["2"]
 
 
 @needs_quickjs
-def test_g1_a_js_first_rule_keeps_its_or_precedence_on_both_profiles() -> None:
+def test_g1_a_js_first_rule_keeps_its_or_precedence() -> None:
     html = '<div class="book">only</div>'
     rule = "<js>var x = 0 || 1; result</js>\n.book"
-    for profile in ("1.1.1", "1.1.2"):
-        with app_profiles.app_profile_scope(profile):
-            assert _plain(vsp.evaluate_book_list(rule, html, _runtime())) == ["only"]
+    assert _plain(vsp.evaluate_book_list(rule, html, _runtime())) == ["only"]
 
 
 def test_g3_bare_selector_range_index_is_applied_to_the_list() -> None:
@@ -294,7 +262,7 @@ def test_g3_bare_selector_range_index_is_applied_to_the_list() -> None:
     assert _plain(vsp.evaluate_book_list("ul li a[0,2]", html, rt)) == ["a0", "a2"]
     assert _plain(vsp.evaluate_book_list("ul li a[!0:9]", html, rt)) == ["a10", "a11"]
     assert _plain(vsp.evaluate_book_list(".tb[1:]", '<div class="tb">x</div><div class="tb">y</div>', rt)) == ["y"]
-    # `||` keeps the first non-empty branch, whose own range applies (zhonghuashici)
+    # `||` keeps the first non-empty branch, whose own range applies (sample-ai)
     assert len(vsp.evaluate_book_list("ul li h2||ul li a[8:]", html, rt)) == 12
     assert _plain(vsp.evaluate_book_list("ul li h3||ul li a[8:]", html, rt)) == ["a8", "a9", "a10", "a11"]
 
@@ -309,14 +277,13 @@ def test_g3_attribute_selectors_with_brackets_are_not_taken_for_index_ranges() -
 
 @needs_quickjs
 def test_g2_get_string_second_boolean_argument_is_unescape_not_content() -> None:
-    """jjwxc: `java.getString(rule, true|false)` is AnalyzeRule.getString(ruleStr, unescape) (AnalyzeRule.kt:256)."""
+    """sample-a: `java.getString(rule, true|false)` is AnalyzeRule.getString(ruleStr, unescape) (AnalyzeRule.kt:256)."""
     content = '{"a": "x&amp;y"}'
     rt = _runtime()
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js("java.getString('$.a', true)", content, rt) == "x&y"
-        assert vsp.evaluate_js("java.getString('$.a', false)", content, rt) == "x&amp;y"
-        assert vsp.evaluate_js("java.getString('$.a')", content, rt) == "x&y"
-    # an explicit content argument still wins (both profiles)
+    assert vsp.evaluate_js("java.getString('$.a', true)", content, rt) == "x&y"
+    assert vsp.evaluate_js("java.getString('$.a', false)", content, rt) == "x&amp;y"
+    assert vsp.evaluate_js("java.getString('$.a')", content, rt) == "x&y"
+    # an explicit content argument still wins
     assert vsp.evaluate_js("java.getString('$.b', '{\"b\": \"z\"}')", content, rt) == "z"
 
 
@@ -340,8 +307,7 @@ def test_g5_a_blank_explore_book_list_falls_back_to_the_search_rule_in_the_pre_c
     assert vsp.has_effective_explore_book_list({"bookSourceUrl": BASE}) is False
 
 
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_g5_a_source_with_only_an_explore_url_and_a_search_book_list_is_not_rejected_as_missing_rules(monkeypatch, profile) -> None:
+def test_g5_a_source_with_only_an_explore_url_and_a_search_book_list_is_not_rejected_as_missing_rules(monkeypatch) -> None:
     monkeypatch.setattr(vsp, "fetch_text", Site({}))
     src = {
         "bookSourceName": "vista",
@@ -350,68 +316,54 @@ def test_g5_a_source_with_only_an_explore_url_and_a_search_book_list_is_not_reje
         "exploreUrl": "/list",
         "ruleSearch": {"bookList": ".b", "name": "a@text", "bookUrl": "a@href"},
     }
-    with app_profiles.app_profile_scope(profile):
-        passed, _seed, detail = vsp.quick_scan_single_source(src)
+    passed, _seed, detail = vsp.quick_scan_single_source(src)
     assert detail.get("failureReason") != "missing search/explore rule"
 
 
-# ============================================================================= 1.1.2 JS shim: Jsoup extras / lists / getElements / `##`
+# ============================================================================= JS shim: Jsoup extras / lists / getElements / `##`
 
 
 @needs_quickjs
-def test_jsoup_shim_extras_exist_only_on_1_1_2() -> None:
+def test_jsoup_shim_extras_exist() -> None:
     code = (
         "var d = org.jsoup.Jsoup.parse('<div class=\"a b\"><p class=\"z\">x</p></div>');"
         "[typeof d.select('div').hasClass, typeof d.select('p').first, typeof d.select('p').parents].join()"
     )
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(code, "", _runtime()) == "undefined,undefined,undefined"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(code, "", _runtime()) == "function,function,function"
+    assert vsp.evaluate_js(code, "", _runtime()) == "function,function,function"
 
 
 @needs_quickjs
-def test_jsoup_shim_extras_semantics_on_1_1_2() -> None:
+def test_jsoup_shim_extras_semantics() -> None:
     page = '<div class="a b"><p class="z">x</p><p>y</p></div>'
-    with app_profiles.app_profile_scope("1.1.2"):
-        rt = _runtime()
-        js = "var d = org.jsoup.Jsoup.parse(%s);" % json.dumps(page)
-        assert vsp.evaluate_js(js + "d.select('div').hasClass('a') + ':' + d.select('div').hasClass('q')", "", rt) == "true:false"
-        assert vsp.evaluate_js(js + "d.select('p').first().text() + d.select('p').last().text()", "", rt) == "xy"
-        assert vsp.evaluate_js(js + "String(d.select('nothing').first())", "", rt) == "null"
-        assert vsp.evaluate_js(js + "d.select('p.z').first().parents().size() > 0", "", rt) == "true"
-        assert vsp.evaluate_js(js + "d.select('p').contains(d.select('p').first())", "", rt) == "true"
-        assert vsp.evaluate_js("typeof Packages.org.jsoup.Jsoup.parse + typeof org.jsoup.Jsoup.connect", "", rt) == "functionfunction"
+    rt = _runtime()
+    js = "var d = org.jsoup.Jsoup.parse(%s);" % json.dumps(page)
+    assert vsp.evaluate_js(js + "d.select('div').hasClass('a') + ':' + d.select('div').hasClass('q')", "", rt) == "true:false"
+    assert vsp.evaluate_js(js + "d.select('p').first().text() + d.select('p').last().text()", "", rt) == "xy"
+    assert vsp.evaluate_js(js + "String(d.select('nothing').first())", "", rt) == "null"
+    assert vsp.evaluate_js(js + "d.select('p.z').first().parents().size() > 0", "", rt) == "true"
+    assert vsp.evaluate_js(js + "d.select('p').contains(d.select('p').first())", "", rt) == "true"
+    assert vsp.evaluate_js("typeof Packages.org.jsoup.Jsoup.parse + typeof org.jsoup.Jsoup.connect", "", rt) == "functionfunction"
 
 
 @needs_quickjs
-def test_list_helpers_are_not_enumerated_by_for_in_only_on_1_1_2() -> None:
+def test_list_helpers_are_not_enumerated_by_for_in() -> None:
     code = "var k = []; var arr = java.getElements('li'); for (var i in arr) k.push(i); k.join()"
     content = "<ul><li>1</li><li>2</li></ul>"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(code, content, _runtime()) == "0,1"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert "toArray" in vsp.evaluate_js(code, content, _runtime()).split(",")
+    assert vsp.evaluate_js(code, content, _runtime()) == "0,1"
 
 
 @needs_quickjs
-def test_get_elements_in_json_mode_returns_objects_only_on_1_1_2() -> None:
+def test_get_elements_in_json_mode_returns_objects() -> None:
     code = "var r = java.getElements('$.a[*]'); r.length + ':' + typeof r[0] + ':' + (r[0] && r[0].id)"
     content = '{"a":[{"id":1},{"id":2}]}'
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(code, content, _runtime()) == "2:object:1"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(code, content, _runtime()).startswith("0:")
+    assert vsp.evaluate_js(code, content, _runtime()) == "2:object:1"
 
 
 @needs_quickjs
-def test_a_rule_replace_suffix_after_a_js_segment_applies_to_the_script_result_only_on_1_1_2() -> None:
+def test_a_rule_replace_suffix_after_a_js_segment_applies_to_the_script_result() -> None:
     rt = _runtime()
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp._evaluate_legado_js_segment("'a、b'##、##,", False, "", rt, True) == ["a,b"]
-        assert vsp._evaluate_legado_js_segment("'a、b'##、##,", True, "", rt, True) == ["a,b"]
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp._evaluate_legado_js_segment("'a、b'##、##,", False, "", rt, True) == []
+    assert vsp._evaluate_legado_js_segment("'a、b'##、##,", False, "", rt, True) == ["a,b"]
+    assert vsp._evaluate_legado_js_segment("'a、b'##、##,", True, "", rt, True) == ["a,b"]
 
 
 def test_split_js_rule_replace_suffix_ignores_hashes_inside_literals_and_comments() -> None:
@@ -428,19 +380,13 @@ def test_split_js_rule_replace_suffix_ignores_hashes_inside_literals_and_comment
 # ================================================================================================== tocContent H / B / J, volume, I
 
 
-def test_h_search_item_kind_is_visible_to_the_book_url_rule_only_on_1_1_2() -> None:
+def test_h_search_item_kind_is_visible_to_the_book_url_rule() -> None:
     rule = {"kind": "span@text", "bookUrl": "a@href"}
     item = '<li><span>玄幻</span><a href="/b/1">x</a></li>'
-    with app_profiles.app_profile_scope("1.1.2"):
-        rt = _runtime()
-        vsp.capture_search_item_rule_variables(rule, item, rt)
-        assert rt.book_kind == "玄幻"
-        assert "book.kind" not in (rt.variables or {})  # Legado's variable map has no such key
-    with app_profiles.app_profile_scope("1.1.1"):
-        rt = _runtime()
-        vsp.capture_search_item_rule_variables(rule, item, rt)
-        assert not rt.book_kind
-        assert "book.kind" not in (rt.variables or {})
+    rt = _runtime()
+    vsp.capture_search_item_rule_variables(rule, item, rt)
+    assert rt.book_kind == "玄幻"
+    assert "book.kind" not in (rt.variables or {})  # Legado's variable map has no such key
 
 
 def _adopt_with_chapter_put() -> vsp.RuleRuntime:
@@ -452,16 +398,13 @@ def _adopt_with_chapter_put() -> vsp.RuleRuntime:
     return target
 
 
-def test_b_chapter_put_variables_reach_the_content_runtime_only_on_1_1_2() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        variables = _adopt_with_chapter_put().variables or {}
-        assert variables.get("vid") == "42"
-        assert not any(str(key).startswith("__chapter.") for key in variables)
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert "vid" not in (_adopt_with_chapter_put().variables or {})
+def test_b_chapter_put_variables_reach_the_content_runtime() -> None:
+    variables = _adopt_with_chapter_put().variables or {}
+    assert variables.get("vid") == "42"
+    assert not any(str(key).startswith("__chapter.") for key in variables)
 
 
-def test_sfacg_an_empty_volume_body_passes_the_content_stage_only_on_1_1_2(monkeypatch) -> None:
+def test_sample_e_an_empty_volume_body_passes_the_content_stage(monkeypatch) -> None:
     src = {"bookSourceName": "V", "bookSourceUrl": BASE, "ruleContent": {"content": "#c@text"}}
     monkeypatch.setattr(vsp, "fetch_text", Site({"/v/1": '<div id="c"></div>'}))
 
@@ -470,15 +413,11 @@ def test_sfacg_an_empty_volume_body_passes_the_content_stage_only_on_1_1_2(monke
         rt.chapter_is_volume = volume
         return vsp.resolve_chapter_content(requests.Session(), src, rt, f"{BASE}/v/1", "第一卷", "书")[0]
 
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert run(True) is True
-        assert run(False) is False  # a normal chapter with an empty body still fails (BookContent.kt:149)
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert run(True) is False
+    assert run(True) is True
+    assert run(False) is False  # a normal chapter with an empty body still fails (BookContent.kt:149)
 
 
-@pytest.mark.parametrize("profile,blocked", (("1.1.1", True), ("1.1.2", False)))
-def test_i_no_static_interaction_verdict_from_rule_text_on_1_1_2(monkeypatch, profile: str, blocked: bool) -> None:
+def test_i_no_static_interaction_verdict_from_rule_text(monkeypatch) -> None:
     monkeypatch.setattr(vsp, "fetch_text", Site({}))
     src = {
         "bookSourceName": "I",
@@ -488,9 +427,8 @@ def test_i_no_static_interaction_verdict_from_rule_text_on_1_1_2(monkeypatch, pr
         "ruleSearch": {"bookList": ".b", "name": "a@text", "bookUrl": "a@href"},
         "ruleContent": {"content": "@js:if (!result) { java.getVerificationCode('x'); } result"},
     }
-    with app_profiles.app_profile_scope(profile):
-        _passed, _seed, detail = vsp.quick_scan_single_source(src)
-    assert (detail.get("failureReason") == "interactive verification required") is blocked
+    _passed, _seed, detail = vsp.quick_scan_single_source(src)
+    assert detail.get("failureReason") != "interactive verification required"
 
 
 # ============================================================================================ Node replay (js G3 / baidu)
@@ -507,13 +445,13 @@ def test_baidu_materialized_request_fixture_carries_the_raw_bytes_as_body_base64
 
     monkeypatch.setattr(vsp, "fetch_text", fake_fetch)
     fixtures = vsp.materialize_js_request_log_fixtures([{"url": f"{BASE}/bin", "method": "GET"}], _runtime())
-    assert fixtures[f"{BASE}/bin"]["bodyBase64"] == base64.b64encode(raw).decode("ascii")
+    assert fixtures[vsp.script_request_key("GET", f"{BASE}/bin")]["bodyBase64"] == base64.b64encode(raw).decode("ascii")
 
 
 def test_materialized_request_fixture_without_raw_bytes_has_no_body_base64(monkeypatch) -> None:
     monkeypatch.setattr(vsp, "fetch_text", lambda session, url, **kwargs: ("ok", url, 200))
     fixtures = vsp.materialize_js_request_log_fixtures([{"url": f"{BASE}/t", "method": "GET"}], _runtime())
-    assert "bodyBase64" not in fixtures[f"{BASE}/t"]
+    assert "bodyBase64" not in fixtures[vsp.script_request_key("GET", f"{BASE}/t")]
 
 
 @needs_node
@@ -523,35 +461,28 @@ def test_node_replay_freezes_the_clock_so_a_time_derived_url_is_stable() -> None
     assert vsp.evaluate_js_with_node(code, "", rt) == "true"
 
 
-# ======================================================================================== js tadu / mingzw: result string methods, `title`
+# ======================================================================================== js sample-z / sample-w: result string methods, `title`
 
 
 @needs_quickjs
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_the_html_string_result_has_the_app_string_prototype_jsoup_methods(profile: str) -> None:
-    """App JSEngine `String.prototype.select / text / attr / html / outerHtml / ownText` (both versions)."""
+def test_the_html_string_result_has_the_app_string_prototype_jsoup_methods() -> None:
+    """App JSEngine `String.prototype.select / text / attr / html / outerHtml / ownText`."""
     item = '<a href="/c/1"><i class="vip">v</i>第1章</a>'
-    with app_profiles.app_profile_scope(profile):
-        rt = _runtime()
-        assert vsp.evaluate_js("result.attr('href') + '|' + result.text() + '|' + result.select('i').text()", item, rt) == "/c/1|v 第1章|v"
-        enumerated = vsp.evaluate_js("var s = []; for (var k in 'ab') s.push(k); s.join()", "", rt).split(",")
-        assert not {"select", "text", "attr", "html", "outerHtml", "ownText"} & set(enumerated)
+    rt = _runtime()
+    assert vsp.evaluate_js("result.attr('href') + '|' + result.text() + '|' + result.select('i').text()", item, rt) == "/c/1|v 第1章|v"
+    enumerated = vsp.evaluate_js("var s = []; for (var k in 'ab') s.push(k); s.join()", "", rt).split(",")
+    assert not {"select", "text", "attr", "html", "outerHtml", "ownText"} & set(enumerated)
 
 
 @needs_quickjs
-def test_tadu_is_vip_rule_runs_hasclass_on_the_item_only_on_1_1_2() -> None:
+def test_sample_z_is_vip_rule_runs_hasclass_on_the_item() -> None:
     item = '<a href="/c/1"><i class="vip">v</i>第1章</a>'
     rule = "@js:result.select('i').hasClass('vip') "
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_rule(rule, item, _runtime(), "html") == ["true"]
-    with app_profiles.app_profile_scope("1.1.1"):
-        rt = _runtime()
-        assert vsp.evaluate_rule(rule, item, rt, "html") == []
-        assert "not a function" in str(rt.script_error)
+    assert vsp.evaluate_rule(rule, item, _runtime(), "html") == ["true"]
 
 
 @needs_quickjs
-def test_mingzw_title_is_bound_in_a_chapter_context_like_legado_evaljs() -> None:
+def test_sample_w_title_is_bound_in_a_chapter_context_like_legado_evaljs() -> None:
     rt = _runtime()
     rt.chapter_active = True
     rt.chapter_title = "第一章"
@@ -586,38 +517,27 @@ def _toc_walk(monkeypatch, body: str, rule: dict[str, Any], *, first_page_only: 
     )
 
 
-def test_p1_1_content_sample_dedups_the_first_16_chapters_by_url_only_on_1_1_2(monkeypatch) -> None:
+def test_p1_1_content_sample_dedups_the_first_16_chapters_by_url(monkeypatch) -> None:
     """App keepLastChapterPerURL == Legado BookChapterList.kt:119-128: of the sampled window only the LAST chapter per url stays, then
-    the first remaining chapter is the sample. 1.1.1 takes chapters.first (xxsy: the placeholder row whose link rule was empty)."""
+    the first remaining chapter is the sample."""
     rule = {"chapterList": "$.list[*]", "chapterName": "$.name", "chapterUrl": "$.url"}
     repeated = json.dumps({"list": [{"name": "序", "url": ""}, {"name": "第1章", "url": "/c/1"}, {"name": "尾", "url": ""}]})
-    with app_profiles.app_profile_scope("1.1.2"):
-        # the placeholder (baseUrl) repeats later in the window, so the first occurrence is dropped
-        assert _toc_walk(monkeypatch, repeated, rule, first_page_only=True)[2] == f"{BASE}/c/1"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert _toc_walk(monkeypatch, repeated, rule, first_page_only=True)[2] == f"{BASE}/toc"
+    # the placeholder (baseUrl) repeats later in the window, so the first occurrence is dropped
+    assert _toc_walk(monkeypatch, repeated, rule, first_page_only=True)[2] == f"{BASE}/c/1"
     single = json.dumps({"list": [{"name": "序", "url": ""}, {"name": "第1章", "url": "/c/1"}]})
-    with app_profiles.app_profile_scope("1.1.2"):
-        # a lone placeholder is not a duplicate: Legado / the App keep it and it is the first chapter
-        assert _toc_walk(monkeypatch, single, rule, first_page_only=True)[2] == f"{BASE}/toc"
+    # a lone placeholder is not a duplicate: Legado / the App keep it and it is the first chapter
+    assert _toc_walk(monkeypatch, single, rule, first_page_only=True)[2] == f"{BASE}/toc"
     dup_real = json.dumps({"list": [{"name": "A", "url": "/c/1"}, {"name": "B", "url": "/c/2"}, {"name": "A again", "url": "/c/1"}]})
-    with app_profiles.app_profile_scope("1.1.2"):
-        # keep-last: the first row's url repeats later, so the sample becomes the second row
-        assert _toc_walk(monkeypatch, dup_real, rule, first_page_only=True)[2] == f"{BASE}/c/2"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert _toc_walk(monkeypatch, dup_real, rule, first_page_only=True)[2] == f"{BASE}/c/1"
+    # keep-last: the first row's url repeats later, so the sample becomes the second row
+    assert _toc_walk(monkeypatch, dup_real, rule, first_page_only=True)[2] == f"{BASE}/c/2"
 
 
-def test_p2_3_a_js_chapter_url_that_returns_empty_does_not_fall_back_to_the_template_only_on_1_1_2(monkeypatch) -> None:
+def test_p2_3_a_js_chapter_url_that_returns_empty_does_not_fall_back_to_the_template(monkeypatch) -> None:
     """Swift `ruleContainsJavaScriptSegment` + blank result: `{{$.id}}@js:""` is an empty URL (-> toc page URL), not `1@js:""`."""
     body = json.dumps({"list": [{"name": "c1", "id": 1}]})
     for rule_text in ('{{$.id}}@js:""', '<js>""</js>{{$.id}}'):
         rule = {"chapterList": "$.list[*]", "chapterName": "$.name", "chapterUrl": rule_text}
-        with app_profiles.app_profile_scope("1.1.2"):
-            assert _toc_walk(monkeypatch, body, rule)[2] == f"{BASE}/toc"
-        with app_profiles.app_profile_scope("1.1.1"):
-            injected = _toc_walk(monkeypatch, body, rule)[2]
-            assert injected != f"{BASE}/toc" and ("@js" in injected or "<js>" in injected)
+        assert _toc_walk(monkeypatch, body, rule)[2] == f"{BASE}/toc"
 
 
 def _author_source(explore: bool) -> dict[str, Any]:
@@ -648,8 +568,8 @@ def _author_pages(book: str, author: str) -> dict[str, Any]:
 LONG_TEXT_R157 = "这是一段足够长的正文内容用于验证。这是一段足够长的正文内容用于验证。"
 
 
-def test_p2_4_mowan_the_search_author_survives_a_detail_page_without_author(monkeypatch) -> None:
-    """Legado BookInfo.kt:76-78 keeps the search author unless the detail author is non-empty (mowan)."""
+def test_p2_4_sample_x_the_search_author_survives_a_detail_page_without_author(monkeypatch) -> None:
+    """Legado BookInfo.kt:76-78 keeps the search author unless the detail author is non-empty (sample-x)."""
     src = _author_source(explore=False)
     src["ruleBookInfo"] = {"name": "h1@text", "tocUrl": "/toc/1"}
     pages = {
@@ -681,27 +601,25 @@ def test_p2_4_explore_chain_keeps_the_explore_author_for_the_chapter_stage(monke
 
 
 @needs_quickjs
-@pytest.mark.parametrize("profile", ("1.1.1", "1.1.2"))
-def test_p2_4_jsoup_connect_body_as_bytes_on_a_plain_get_is_the_raw_payload(monkeypatch, profile: str) -> None:
+def test_p2_4_jsoup_connect_body_as_bytes_on_a_plain_get_is_the_raw_payload(monkeypatch) -> None:
     raw = bytes([0, 1, 200, 255])
     monkeypatch.setattr(vsp, "fetch_text", lambda session, url, **kwargs: ("lossy", url, 200))
     monkeypatch.setattr(vsp, "fetch_bytes", lambda session, url, headers=None, timeout=0: (raw, url, 200))
-    with app_profiles.app_profile_scope(profile):
-        out = vsp.evaluate_js(
-            "org.jsoup.Jsoup.connect('" + BASE + "/bin').execute().bodyAsBytes().join(',')", "", _runtime()
-        )
+    out = vsp.evaluate_js(
+        "org.jsoup.Jsoup.connect('" + BASE + "/bin').execute().bodyAsBytes().join(',')", "", _runtime()
+    )
     assert out == "0,1,-56,-1"
 
 
 def test_p2_4_xpath_double_slash_attribute_after_an_element_selects_every_attribute_node() -> None:
-    """blxsw `//h2/a//@href`: Legado AnalyzeByXPath (JsoupXpath) evaluates `//@href` below the matched element; XPath 1.0 semantics
+    """sample-af `//h2/a//@href`: Legado AnalyzeByXPath (JsoupXpath) evaluates `//@href` below the matched element; XPath 1.0 semantics
     `descendant-or-self::*/@href` - the element's own href is included."""
     html = '<div><h2><a href="/a1">x</a></h2><h2><a href="/a2">y</a></h2></div>'
     values = vsp.xpath_extract(html, "//h2/a//@href", "text", BASE)
     assert [v for v in values] == ["/a1", "/a2"] or [v for v in values] == [f"{BASE}/a1", f"{BASE}/a2"]
 
 
-def test_p2_6_detail_stage_binds_intro_last_chapter_cover_before_the_toc_url_rule_only_on_1_1_2(monkeypatch) -> None:
+def test_p2_6_detail_stage_binds_intro_last_chapter_cover_before_the_toc_url_rule(monkeypatch) -> None:
     src = {
         "bookSourceName": "D",
         "bookSourceUrl": BASE,
@@ -715,50 +633,34 @@ def test_p2_6_detail_stage_binds_intro_last_chapter_cover_before_the_toc_url_rul
         "ruleToc": {"chapterList": ".toc li", "chapterName": "a@text", "chapterUrl": "a@href"},
     }
     detail_page = '<h1>Book</h1><p class="intro">introX</p><p class="last">lastY</p><img src="/cover.png">'
-    toc_urls = {}
-    for profile in ("1.1.1", "1.1.2"):
-        monkeypatch.setattr(vsp, "fetch_text", PrefixSite({"/book": detail_page}))
-        with app_profiles.app_profile_scope(profile):
-            _ok, _name, toc_url, _err = vsp._run_detail_stage(
-                requests.Session(), src, vsp.make_runtime(src), {"stages": {}}, f"{BASE}/book", stage="detail", label="x"
-            )
-        toc_urls[profile] = toc_url
-    assert "i=introX" in toc_urls["1.1.2"] and "l=lastY" in toc_urls["1.1.2"] and "c=" + BASE + "/cover.png" in toc_urls["1.1.2"]
-    assert "introX" not in toc_urls["1.1.1"] and "lastY" not in toc_urls["1.1.1"]
+    monkeypatch.setattr(vsp, "fetch_text", PrefixSite({"/book": detail_page}))
+    _ok, _name, toc_url, _err = vsp._run_detail_stage(
+        requests.Session(), src, vsp.make_runtime(src), {"stages": {}}, f"{BASE}/book", stage="detail", label="x"
+    )
+    assert "i=introX" in toc_url and "l=lastY" in toc_url and "c=" + BASE + "/cover.png" in toc_url
 
 
 @needs_quickjs
-def test_get_string_unescape_flag_is_honoured_only_on_1_1_2() -> None:
+def test_get_string_unescape_flag_is_honoured() -> None:
     content = '{"a": "x&amp;y"}'
     code = "java.getString('$.a', false)"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(code, content, _runtime()) == "x&amp;y"
-        assert vsp.evaluate_js("java.getString('$.a', true)", content, _runtime()) == "x&y"
-    with app_profiles.app_profile_scope("1.1.1"):
-        # the old App ignores the boolean (it is still not the content) and always unescapes
-        assert vsp.evaluate_js(code, content, _runtime()) == "x&y"
-        assert vsp.evaluate_js("java.getString('$.a', true)", content, _runtime()) == "x&y"
+    assert vsp.evaluate_js(code, content, _runtime()) == "x&amp;y"
+    assert vsp.evaluate_js("java.getString('$.a', true)", content, _runtime()) == "x&y"
 
 
 @needs_node
 def test_get_string_unescape_flag_on_the_node_engine() -> None:
     content = '{"a": "x&amp;y"}'
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js_with_node("java.getString('$.a', false)", content, _runtime()) == "x&amp;y"
-        assert vsp.evaluate_js_with_node("java.getString('$.a', true)", content, _runtime()) == "x&y"
-        assert vsp.evaluate_js_with_node("java.getString('$.a')", content, _runtime()) == "x&y"
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js_with_node("java.getString('$.a', false)", content, _runtime()) == "x&y"
+    assert vsp.evaluate_js_with_node("java.getString('$.a', false)", content, _runtime()) == "x&amp;y"
+    assert vsp.evaluate_js_with_node("java.getString('$.a', true)", content, _runtime()) == "x&y"
+    assert vsp.evaluate_js_with_node("java.getString('$.a')", content, _runtime()) == "x&y"
 
 
 @needs_quickjs
-def test_a_js_list_rule_cuts_the_replace_suffix_off_the_script_only_on_1_1_2() -> None:
+def test_a_js_list_rule_cuts_the_replace_suffix_off_the_script() -> None:
     """App RuleEvaluator `.javascript` list case (:1826): `@js:code##regex##repl` runs `code` only."""
     rule = "@js:['<i>a</i>', '<i>b</i>']##x##y"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert _plain(vsp.evaluate_book_list(rule, "<x/>", _runtime())) == ["a", "b"]
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert _plain(vsp.evaluate_book_list(rule, "<x/>", _runtime())) == []
+    assert _plain(vsp.evaluate_book_list(rule, "<x/>", _runtime())) == ["a", "b"]
 
 
 @pytest.mark.parametrize(
@@ -799,31 +701,28 @@ def test_node_frozen_clock_date_call_form_and_replay_only() -> None:
 
 
 @needs_quickjs
-def test_list_js_tail_result_is_an_array_with_helpers_and_the_return_is_the_new_list_on_1_1_2() -> None:
+def test_list_js_tail_result_is_an_array_with_helpers_and_the_return_is_the_new_list() -> None:
     html = '<ul><li class="b"><a href="/x">aa</a></li><li class="b"><a href="/y">bb</a></li></ul>'
     helpers = ".b<js>[result.length, result.first().indexOf('aa') > 0, result.last().indexOf('bb') > 0, result.text(), result.attr('class'), result.select('a').size()].join('|')</js>"
-    with app_profiles.app_profile_scope("1.1.2"):
-        out = vsp.evaluate_book_list(helpers, html, _runtime())
+    out = vsp.evaluate_book_list(helpers, html, _runtime())
     assert out == ['2|true|true|aa bb|b|2']
-    with app_profiles.app_profile_scope("1.1.2"):
-        # an empty-array return -> empty list; an exception in the tail -> empty list (no per-item fallback)
-        assert vsp.evaluate_book_list(".b<js>[]</js>", html, _runtime()) == []
-        assert vsp.evaluate_book_list(".b<js>throw new Error('x')</js>", html, _runtime()) == []
-        # selector segments after the JS segment still run per item of the returned list
-        rows = vsp.evaluate_book_list(".b<js>result.toArray()</js>a", html, _runtime())
-        assert _plain(rows) == ["aa", "bb"]
+    # an empty-array return -> empty list; an exception in the tail -> empty list (no per-item fallback)
+    assert vsp.evaluate_book_list(".b<js>[]</js>", html, _runtime()) == []
+    assert vsp.evaluate_book_list(".b<js>throw new Error('x')</js>", html, _runtime()) == []
+    # selector segments after the JS segment still run per item of the returned list
+    rows = vsp.evaluate_book_list(".b<js>result.toArray()</js>a", html, _runtime())
+    assert _plain(rows) == ["aa", "bb"]
 
 
 @needs_quickjs
-def test_list_js_tail_json_items_arrive_as_objects_on_1_1_2() -> None:
+def test_list_js_tail_json_items_arrive_as_objects() -> None:
     body = '{"a": [{"n": "x"}, {"n": "y"}]}'
     rule = "$.a[*]<js>result.toArray().map(function (o) { return typeof o + ':' + o.n; })</js>"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_book_list(rule, body, _runtime()) == ["object:x", "object:y"]
+    assert vsp.evaluate_book_list(rule, body, _runtime()) == ["object:x", "object:y"]
 
 
 @needs_quickjs
-def test_list_js_tail_inline_sort_yields_both_anchors_on_both_profiles_in_profile_order() -> None:
+def test_list_js_tail_inline_sort_yields_both_anchors() -> None:
     """scripts/tests `test_toc_chapter_list_inline_js_receives_jsoup_array`: `.g<js>…join("")</js>tag.a`."""
     html = (
         '<ul><li class="g" data-order="2"><a href="/chapter/2.html">Second</a></li>'
@@ -833,156 +732,134 @@ def test_list_js_tail_inline_sort_yields_both_anchors_on_both_profiles_in_profil
         ".g\n<js>\nlist = result.toArray();\nl = list.sort((a,b)=>a.attr(\"data-order\")-b.attr(\"data-order\"));\n"
         "l.join(\"\")\n</js>\ntag.a"
     )
-    with app_profiles.app_profile_scope("1.1.2"):
-        items = vsp.evaluate_book_list(rule, html, _runtime())
-        assert len(items) == 2 and "/chapter/1.html" in items[0] and "/chapter/2.html" in items[1]
-    with app_profiles.app_profile_scope("1.1.1"):
-        # per item (old App): both anchors, the list order is not sorted
-        items = vsp.evaluate_book_list(rule, html, _runtime())
-        assert len(items) == 2 and "/chapter/2.html" in items[0]
+    items = vsp.evaluate_book_list(rule, html, _runtime())
+    assert len(items) == 2 and "/chapter/1.html" in items[0] and "/chapter/2.html" in items[1]
 
 
 @needs_quickjs
-def test_get_elements_json_mode_detection_follows_legado_source_rule_init_on_1_1_2() -> None:
+def test_get_elements_json_mode_detection_follows_legado_source_rule_init() -> None:
     content = '{"a": [{"n": "x"}]}'
-    with app_profiles.app_profile_scope("1.1.2"):
-        rt = _runtime()
-        assert vsp.evaluate_js("var r = java.getElements('$.a[*]', '" + content + "'); typeof r[0] + ':' + r[0].n", "", rt) == "object:x"
-        # explicit CSS / `@@` / XPath / `/`-prefixed rules never are JSON mode, even on JSON content
-        # a bare rule on JSON content is JSON mode (a CSS reading of `a` would find nothing)
-        assert vsp.evaluate_js("var r = java.getElements('a', '" + content + "'); typeof r[0]", "", rt) == "object"
-        for rule in ("@css:a", "@@a", "@xpath://a", "//a"):
-            assert vsp.evaluate_js("var r = java.getElements(" + json.dumps(rule) + ", '" + content + "'); typeof r[0]", "", rt) != "object"
-        # a scalar string that merely starts with `{` is not parsed outside JSON mode
-        html = '<p>{"k": 1}</p>'
-        assert vsp.evaluate_js("var r = java.getElements('p', " + json.dumps(html) + "); r[0].text()", "", rt) == '{"k": 1}'
+    rt = _runtime()
+    assert vsp.evaluate_js("var r = java.getElements('$.a[*]', '" + content + "'); typeof r[0] + ':' + r[0].n", "", rt) == "object:x"
+    # explicit CSS / `@@` / XPath / `/`-prefixed rules never are JSON mode, even on JSON content
+    # a bare rule on JSON content is JSON mode (a CSS reading of `a` would find nothing)
+    assert vsp.evaluate_js("var r = java.getElements('a', '" + content + "'); typeof r[0]", "", rt) == "object"
+    for rule in ("@css:a", "@@a", "@xpath://a", "//a"):
+        assert vsp.evaluate_js("var r = java.getElements(" + json.dumps(rule) + ", '" + content + "'); typeof r[0]", "", rt) != "object"
+    # a scalar string that merely starts with `{` is not parsed outside JSON mode
+    html = '<p>{"k": 1}</p>'
+    assert vsp.evaluate_js("var r = java.getElements('p', " + json.dumps(html) + "); r[0].text()", "", rt) == '{"k": 1}'
 
 
 @needs_quickjs
 def test_jsoup_parents_is_empty_without_a_document_root_and_nearest_first_with_one() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        rt = _runtime()
-        html = '<div id="o"><section id="m"><p id="p">x</p></section></div>'
-        nearest = vsp.evaluate_js(
-            "var d = org.jsoup.Jsoup.parse(" + json.dumps(html) + "); d.select('p').first().parents()[0].attr('id')", "", rt
-        )
-        assert nearest == "m"
-        # a getElements item has no Document root in the shim: no ancestors
-        assert vsp.evaluate_js("java.getElements('p', " + json.dumps(html) + ").first().parents().size()", "", rt) == "0"
+    rt = _runtime()
+    html = '<div id="o"><section id="m"><p id="p">x</p></section></div>'
+    nearest = vsp.evaluate_js(
+        "var d = org.jsoup.Jsoup.parse(" + json.dumps(html) + "); d.select('p').first().parents()[0].attr('id')", "", rt
+    )
+    assert nearest == "m"
+    # a getElements item has no Document root in the shim: no ancestors
+    assert vsp.evaluate_js("java.getElements('p', " + json.dumps(html) + ").first().parents().size()", "", rt) == "0"
 
 
-def test_a_js_chapter_url_rule_with_a_template_never_takes_the_literal_branch_on_1_1_2(monkeypatch) -> None:
+def test_a_js_chapter_url_rule_with_a_template_never_takes_the_literal_branch(monkeypatch) -> None:
     """E1 final: a rule containing JS skips the whole literal template-expansion branch (not only on a blank result)."""
     body = json.dumps({"list": [{"name": "c1", "id": 1}]})
     rule = {"chapterList": "$.list[*]", "chapterName": "$.name", "chapterUrl": '{{$.id}}/q@js:"/p/" + "{{" + "$.id}}"'}
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert _toc_walk(monkeypatch, body, rule)[2] == f"{BASE}/p/1"
+    assert _toc_walk(monkeypatch, body, rule)[2] == f"{BASE}/p/1"
 
 
 @needs_quickjs
 def test_list_js_tail_addendum_empty_list_runs_the_tail_and_empty_returns_are_empty_lists() -> None:
     html = '<ul><li class="b"><a href="/x">aa</a></li></ul>'
-    with app_profiles.app_profile_scope("1.1.2"):
-        # (a) the tail still runs when the previous segment found nothing (`result` is the empty list)
-        assert vsp.evaluate_book_list(".nomatch<js>'size=' + result.length</js>", html, _runtime()) == ["size=0"]
-        # (d) undefined / null / "" -> empty list (never the bound list); null / undefined array elements are skipped
-        for body in ("undefined", "null", "''", "var z = 1;", "[null, undefined]"):
-            assert vsp.evaluate_book_list(".b<js>" + body + "</js>", html, _runtime()) == [], body
-        assert vsp.evaluate_book_list(".b<js>['k', null, undefined, 'm']</js>", html, _runtime()) == ["k", "m"]
+    # (a) the tail still runs when the previous segment found nothing (`result` is the empty list)
+    assert vsp.evaluate_book_list(".nomatch<js>'size=' + result.length</js>", html, _runtime()) == ["size=0"]
+    # (d) undefined / null / "" -> empty list (never the bound list); null / undefined array elements are skipped
+    for body in ("undefined", "null", "''", "var z = 1;", "[null, undefined]"):
+        assert vsp.evaluate_book_list(".b<js>" + body + "</js>", html, _runtime()) == [], body
+    assert vsp.evaluate_book_list(".b<js>['k', null, undefined, 'm']</js>", html, _runtime()) == ["k", "m"]
 
 
 @needs_quickjs
 def test_list_js_tail_addendum_to_string_forms_and_elements_methods() -> None:
     html = '<ul><li class="b c"><a href="/x">aa</a></li><li class="b"><a href="/y">bb</a></li></ul>'
-    with app_profiles.app_profile_scope("1.1.2"):
-        # (c) HTML mode: Elements methods; toString joins outerHTML by a newline
-        probe = (
-            ".b<js>[String(result).split('\\n').length, result.eachText().join('+'), result.eq(1).text(), result.hasClass('c'), "
-            "result.hasClass('zz'), result.attr('class'), result.html().indexOf('<a href') >= 0, result.outerHtml().indexOf('<li') >= 0, "
-            "typeof result.remove()].join('|')</js>"
-        )
-        assert vsp.evaluate_book_list(probe, html, _runtime()) == ["2|aa+bb|bb|true|false|b c|true|true|object"]
-        # (b) JSON mode: `[` + raw JSON joined by `,` + `]`, and each object's toString is its raw JSON
-        body = '{"a": [{"n": 1}, {"n": 2}]}'
-        out = vsp.evaluate_book_list("$.a[*]<js>[String(result), result[0].toString(), result.toString()].join('|')</js>", body, _runtime())
-        assert out == ['[{"n": 1},{"n": 2}]|{"n": 1}|[{"n": 1},{"n": 2}]']
+    # (c) HTML mode: Elements methods; toString joins outerHTML by a newline
+    probe = (
+        ".b<js>[String(result).split('\\n').length, result.eachText().join('+'), result.eq(1).text(), result.hasClass('c'), "
+        "result.hasClass('zz'), result.attr('class'), result.html().indexOf('<a href') >= 0, result.outerHtml().indexOf('<li') >= 0, "
+        "typeof result.remove()].join('|')</js>"
+    )
+    assert vsp.evaluate_book_list(probe, html, _runtime()) == ["2|aa+bb|bb|true|false|b c|true|true|object"]
+    # (b) JSON mode: `[` + raw JSON joined by `,` + `]`, and each object's toString is its raw JSON
+    body = '{"a": [{"n": 1}, {"n": 2}]}'
+    out = vsp.evaluate_book_list("$.a[*]<js>[String(result), result[0].toString(), result.toString()].join('|')</js>", body, _runtime())
+    assert out == ['[{"n": 1},{"n": 2}]|{"n": 1}|[{"n": 1},{"n": 2}]']
 
 
 @needs_quickjs
 def test_list_js_tail_addendum_only_container_items_are_parsed() -> None:
     body = '{"a": ["x", {"n": 1}, 5]}'
     rule = "$.a[*]<js>result.toArray().map(function (v) { return typeof v; })</js>"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_book_list(rule, body, _runtime()) == ["string", "object", "string"]
+    assert vsp.evaluate_book_list(rule, body, _runtime()) == ["string", "object", "string"]
 
 
 @needs_quickjs
 def test_list_js_tail_blank_script_keeps_the_list_and_blank_results_are_dropped() -> None:
     html = '<ul><li class="b"><a href="/x">aa</a></li></ul>'
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert len(vsp.evaluate_book_list(".b<js>   </js>", html, _runtime())) == 1
-        assert vsp.evaluate_book_list(".b<js>['k', '  ', 'm']</js>", html, _runtime()) == ["k", "m"]
+    assert len(vsp.evaluate_book_list(".b<js>   </js>", html, _runtime())) == 1
+    assert vsp.evaluate_book_list(".b<js>['k', '  ', 'm']</js>", html, _runtime()) == ["k", "m"]
 
 
 @needs_quickjs
 def test_list_js_tail_empty_list_prints_per_the_page_mode_json_array_or_empty_html() -> None:
     """Swift `listResultIsJSON: isJSONContent(html)`: the PAGE decides the mode, so an empty list in a JSON page is `[]`
-    (ndlib `result != "[]" ? result : fallback`), and an empty Elements list in an HTML page is the empty string."""
-    with app_profiles.app_profile_scope("1.1.2"):
-        json_rule = "$.none[*]<js>'<' + String(result) + '>'</js>"
-        assert vsp.evaluate_book_list(json_rule, '{"a": [1]}', _runtime()) == ["<[]>"]
-        assert vsp.evaluate_book_list(".nomatch<js>'<' + String(result) + '>'</js>", "<p>x</p>", _runtime()) == ["<>"]
+    (sample-b `result != "[]" ? result : fallback`), and an empty Elements list in an HTML page is the empty string."""
+    json_rule = "$.none[*]<js>'<' + String(result) + '>'</js>"
+    assert vsp.evaluate_book_list(json_rule, '{"a": [1]}', _runtime()) == ["<[]>"]
+    assert vsp.evaluate_book_list(".nomatch<js>'<' + String(result) + '>'</js>", "<p>x</p>", _runtime()) == ["<>"]
 
 
 @needs_quickjs
-def test_segment_after_a_js_segment_runs_on_the_whole_list_in_json_mode_on_1_1_2() -> None:
+def test_segment_after_a_js_segment_runs_on_the_whole_list_in_json_mode() -> None:
     """E1 final / Legado getElements: `$.a<js>result</js>$.[*]` on `{"a":[{"n":1},{"n":2}]}` gives the two items (not the fields of each)."""
     body = '{"a": [{"n": 1}, {"n": 2}]}'
     rule = "$.a<js>result</js>$.[*]"
-    with app_profiles.app_profile_scope("1.1.2"):
-        rows = vsp.evaluate_book_list(rule, body, _runtime())
-        assert [json.loads(row) for row in rows] == [{"n": 1}, {"n": 2}]
-    with app_profiles.app_profile_scope("1.1.1"):
-        # old App: per item, so each object is searched alone and yields its field values
-        assert vsp.evaluate_book_list(rule, body, _runtime()) != rows
+    rows = vsp.evaluate_book_list(rule, body, _runtime())
+    assert [json.loads(row) for row in rows] == [{"n": 1}, {"n": 2}]
 
 
 @needs_quickjs
-def test_segment_after_a_js_segment_runs_on_the_joined_outer_html_in_html_mode_on_1_1_2() -> None:
+def test_segment_after_a_js_segment_runs_on_the_joined_outer_html_in_html_mode() -> None:
     html = '<ul><li class="b"><a href="/x">aa</a></li><li class="b"><a href="/y">bb</a></li></ul>'
-    with app_profiles.app_profile_scope("1.1.2"):
-        rows = vsp.evaluate_book_list(".b<js>result</js>a", html, _runtime())
-        assert _plain(rows) == ["aa", "bb"]
-        # a selector -> selector chain that never passed through JS stays per item
-        assert _plain(vsp.evaluate_book_list(".b@a", html, _runtime())) == ["aa", "bb"]
+    rows = vsp.evaluate_book_list(".b<js>result</js>a", html, _runtime())
+    assert _plain(rows) == ["aa", "bb"]
+    # a selector -> selector chain that never passed through JS stays per item
+    assert _plain(vsp.evaluate_book_list(".b@a", html, _runtime())) == ["aa", "bb"]
 
 
 @needs_quickjs
-def test_js_returning_a_string_hands_that_raw_string_to_the_next_segment_on_1_1_2() -> None:
+def test_js_returning_a_string_hands_that_raw_string_to_the_next_segment() -> None:
     """R157b zhongyue: `<js>…ajax(…)</js>$.chapter_list` - the JS returns the JSON text of the toc, which the next segment parses as content
     (Legado getElements: String -> content, list/array -> list)."""
     inner = json.dumps({"chapter_list": [{"n": 1}, {"n": 2}]})
     page = json.dumps({"data": {"link": inner}})
     rule = "<js>JSON.parse(result).data.link</js>$.chapter_list"
     expected = [{"n": 1}, {"n": 2}]
-    with app_profiles.app_profile_scope("1.1.2"):
-        rows = vsp.evaluate_book_list(rule, page, _runtime())
-        assert [json.loads(row) for row in rows] == expected
-        # the same through a JS tail after a first segment (`result` is the list, the JS returns a string)
-        tail = "$.data<js>JSON.parse(result.first()).link</js>$.chapter_list"
-        assert [json.loads(row) for row in vsp.evaluate_book_list(tail, page, _runtime())] == expected
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert [json.loads(row) for row in vsp.evaluate_book_list(rule, page, _runtime())] == expected
+    rows = vsp.evaluate_book_list(rule, page, _runtime())
+    assert [json.loads(row) for row in rows] == expected
+    # the same through a JS tail after a first segment (`result` is the list, the JS returns a string)
+    tail = "$.data<js>JSON.parse(result.first()).link</js>$.chapter_list"
+    assert [json.loads(row) for row in vsp.evaluate_book_list(tail, page, _runtime())] == expected
 
 
 @needs_quickjs
-def test_js_returning_an_html_string_then_a_css_selector_and_array_returns_stay_lists_on_1_1_2() -> None:
-    with app_profiles.app_profile_scope("1.1.2"):
-        rows = vsp.evaluate_book_list("<js>'<ul><li>a</li><li>b</li></ul>'</js>li", "<p>x</p>", _runtime())
-        assert _plain(rows) == ["a", "b"]
-        # an array return is a list for the next segment (ndlib shape): the selector sees the list, not a string
-        body = '{"a": [{"n": 1}, {"n": 2}]}'
-        rows = vsp.evaluate_book_list("$.a<js>result.toArray()</js>$.[*]", body, _runtime())
-        assert [json.loads(row) for row in rows] == [{"n": 1}, {"n": 2}]
-        # a JS that is the last segment keeps its result
-        assert vsp.evaluate_book_list("$.a<js>'k'</js>", body, _runtime()) == ["k"]
+def test_js_returning_an_html_string_then_a_css_selector_and_array_returns_stay_lists() -> None:
+    rows = vsp.evaluate_book_list("<js>'<ul><li>a</li><li>b</li></ul>'</js>li", "<p>x</p>", _runtime())
+    assert _plain(rows) == ["a", "b"]
+    # an array return is a list for the next segment (sample-b shape): the selector sees the list, not a string
+    body = '{"a": [{"n": 1}, {"n": 2}]}'
+    rows = vsp.evaluate_book_list("$.a<js>result.toArray()</js>$.[*]", body, _runtime())
+    assert [json.loads(row) for row in rows] == [{"n": 1}, {"n": 2}]
+    # a JS that is the last segment keeps its result
+    assert vsp.evaluate_book_list("$.a<js>'k'</js>", body, _runtime()) == ["k"]

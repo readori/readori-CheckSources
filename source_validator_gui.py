@@ -20,20 +20,14 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from tk_hint import HintButton, titled_frame
+from validator.app_profiles import APP_RULES_TEXT
+
 
 PROGRESS_RE = re.compile(r"Progress:\s*(\d+)/(\d+),\s*passed=(\d+)")
 ROUND_RE = re.compile(r"=== .*?(\d+)/(\d+) 轮")
 LOADED_RE = re.compile(r"Loaded\s+(\d+)\s+records.*?(\d+)\s+unique source URLs")
 STAGE_RE = re.compile(r"stage=([\w-]+)")
-PROFILE_RE = re.compile(r"=== App (\d+\.\d+\.\d+)")
-
-# R143: the label shown in the selector -> value of the CLI's --app-version. The first entry is the default
-# (App 1.1.1 is the current public build).
-APP_VERSION_CHOICES = {
-    "1.1.1（当前公开版）": "1.1.1",
-    "1.1.2（下一版）": "1.1.2",
-    "两版对比": "both",
-}
 
 
 def application_dir() -> Path:
@@ -69,6 +63,21 @@ def apply_window_icon(root: tk.Misc) -> None:
         pass
 
 
+MAKER_BUTTON_TEXT = "规则生成…"
+
+
+def maker_available() -> bool:
+    """Whether the optional 「规则生成」 add-on is shipped (workbench_maker_page.py + validator/source_maker*.py);
+    without it this window has no button for it and the workbench no page."""
+    try:
+        import workbench_maker_page
+    except ModuleNotFoundError as exc:
+        if exc.name != "workbench_maker_page":
+            raise
+        return False
+    return workbench_maker_page.available()
+
+
 def child_command() -> list[str]:
     root = application_dir()
     if getattr(sys, "frozen", False):
@@ -100,11 +109,11 @@ class ValidatorApp(tk.Tk):
         self.workers_var = tk.IntVar(value=min(20, max(8, (os.cpu_count() or 4) * 2)))
         self.rounds_var = tk.IntVar(value=1)
         self.min_pass_var = tk.IntVar(value=1)
+        self.include_readable_var = tk.BooleanVar(value=True)
         self.quick_timeout_var = tk.IntVar(value=8)
-        self.source_timeout_var = tk.IntVar(value=30)
+        self.source_timeout_var = tk.IntVar(value=-1)  # -1: the App's own limits
         self.idle_timeout_var = tk.IntVar(value=180)
         self.limit_var = tk.IntVar(value=0)
-        self.app_version_var = tk.StringVar(value=next(iter(APP_VERSION_CHOICES)))
         self.status_var = tk.StringVar(value="请选择 JSON 文件或目录，然后开始验证")
         self.detail_var = tk.StringVar(value="")
         self.progress_var = tk.DoubleVar(value=0)
@@ -124,56 +133,44 @@ class ValidatorApp(tk.Tk):
         except tk.TclError:
             pass
         style.configure("Title.TLabel", font=("Segoe UI", 18, "bold"))
-        style.configure("Hint.TLabel", foreground="#56616b")
         style.configure("Primary.TButton", padding=(12, 7))
 
         outer = ttk.Frame(self, padding=18)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Readori 书源验证器", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="搜索/发现 → 详情 → 目录 → 正文；每个书源有独立硬超时，不会拖死整批任务。",
-            style="Hint.TLabel",
-        ).pack(anchor="w", pady=(3, 14))
+        head = ttk.Frame(outer)
+        head.pack(fill="x")
+        ttk.Label(head, text="Readori 书源验证器", style="Title.TLabel").pack(side="left")
+        HintButton(
+            head, "搜索/发现 → 详情 → 目录 → 正文；每个书源有独立硬超时，不会拖死整批任务。",
+            area=outer, pack={"anchor": "w", "pady": (3, 0), "after": head},
+        ).pack(side="left", padx=(8, 0))
 
-        paths = ttk.LabelFrame(outer, text="输入与输出", padding=12)
-        paths.pack(fill="x")
+        paths = titled_frame(
+            outer, "输入与输出", "文件和目录二选一；选择目录时会读取其中的 JSON/JSON5 书源包。",
+            grid={"row": 3, "column": 1, "columnspan": 2, "sticky": "w", "pady": (8, 0)}, padding=12,
+        )
+        paths.pack(fill="x", pady=(14, 0))
         self._path_row(paths, 0, "书源 JSON 文件", self.file_input_var, self._choose_file, "选择文件")
         self._path_row(paths, 1, "书源 JSON 目录", self.directory_input_var, self._choose_directory, "选择目录")
         self._path_row(paths, 2, "输出目录", self.output_var, self._choose_output, "选择目录")
-        ttk.Label(
-            paths,
-            text="文件和目录二选一；选择目录时会读取其中的 JSON/JSON5 书源包。",
-            style="Hint.TLabel",
-        ).grid(row=3, column=1, columnspan=2, sticky="w", pady=(8, 0))
 
-        options = ttk.LabelFrame(outer, text="验证参数", padding=12)
+        options = titled_frame(
+            outer, "验证参数",
+            "流水线：先去重，再快速扫描，然后做完整链路和稳定复测；快速扫描没看完的会再完整检查。0 表示不限制。\n"
+            + APP_RULES_TEXT + "，和 App 里「校验书源」用同样的标准。",
+            grid={"row": 3, "column": 0, "columnspan": 6, "sticky": "w", "pady": (9, 0)}, padding=12,
+        )
         options.pack(fill="x", pady=(14, 0))
         self._spin(options, 0, 0, "并发数", self.workers_var, 1, 64)
         self._spin(options, 0, 2, "稳定复测轮次", self.rounds_var, 1, 5)
         self._spin(options, 0, 4, "最低通过轮次", self.min_pass_var, 1, 5)
         self._spin(options, 1, 0, "快速扫描超时", self.quick_timeout_var, 0, 60)
-        self._spin(options, 1, 2, "完整验证超时", self.source_timeout_var, 0, 600)
+        self._spin(options, 1, 2, "完整验证超时（-1 同 App）", self.source_timeout_var, -1, 600)
         self._spin(options, 1, 4, "无进度超时(秒)", self.idle_timeout_var, 0, 3600)
         self._spin(options, 2, 0, "仅验证前 N 个", self.limit_var, 0, 1_000_000)
-        ttk.Label(options, text="App 版本").grid(row=2, column=2, sticky="w", padx=(0, 5), pady=4)
-        ttk.Combobox(
-            options,
-            textvariable=self.app_version_var,
-            values=list(APP_VERSION_CHOICES),
-            state="readonly",
-            width=16,
-        ).grid(row=2, column=3, columnspan=2, sticky="w", padx=(0, 22), pady=4)
-        ttk.Label(
-            options,
-            text="流水线：先去重，再以 5-10 秒快速扫描筛选，最后对通过源做完整链路和稳定复测；0 表示不限制。",
-            style="Hint.TLabel",
-        ).grid(row=3, column=0, columnspan=6, sticky="w", pady=(9, 0))
-        ttk.Label(
-            options,
-            text="默认按当前公开版 1.1.1 判定；两版对比会额外输出 *.app-1.1.2.json。",
-            style="Hint.TLabel",
-        ).grid(row=4, column=0, columnspan=6, sticky="w", pady=(3, 0))
+        ttk.Checkbutton(
+            options, text="通过书源文件里包含「可以阅读，发现失效」的书源", variable=self.include_readable_var,
+        ).grid(row=2, column=2, columnspan=4, sticky="w", padx=(12, 0))
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(14, 8))
@@ -184,6 +181,8 @@ class ValidatorApp(tk.Tk):
         self.open_button = ttk.Button(actions, text="打开输出目录", command=self._open_output, state="disabled")
         self.open_button.pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="书源工作台…", command=self._open_workbench).pack(side="left", padx=(8, 0))
+        if maker_available():
+            ttk.Button(actions, text=MAKER_BUTTON_TEXT, command=lambda: self._open_workbench(maker=True)).pack(side="left", padx=(8, 0))
         ttk.Label(actions, textvariable=self.status_var).pack(side="right")
 
         progress = ttk.Frame(outer)
@@ -270,12 +269,13 @@ class ValidatorApp(tk.Tk):
             "--min-pass-rounds", str(max(1, self.min_pass_var.get())),
             "--idle-timeout", str(max(0, self.idle_timeout_var.get())),
             "--quick-timeout", str(max(0, self.quick_timeout_var.get())),
-            "--source-timeout", str(max(0, self.source_timeout_var.get())),
+            "--source-timeout", str(max(-1, self.source_timeout_var.get())),
             "--no-mirror",
-            "--app-version", APP_VERSION_CHOICES.get(self.app_version_var.get(), next(iter(APP_VERSION_CHOICES.values()))),
         ]
         if self.limit_var.get() > 0:
             command.extend(["--limit", str(self.limit_var.get())])
+        if not self.include_readable_var.get():
+            command.append("--exclude-readable")
 
         # A frozen GUI is a windowed process, but the validator child is a
         # console executable (or python.exe during development).  On Windows
@@ -358,9 +358,6 @@ class ValidatorApp(tk.Tk):
                         if stage.startswith("stability-"):
                             stage = "稳定性复测 " + stage.split("-", 1)[1]
                         self.status_var.set(stage_labels.get(stage, stage))
-                profile_match = PROFILE_RE.search(line)
-                if profile_match:
-                    self.status_var.set(f"App {profile_match.group(1)} 验证")
                 round_match = ROUND_RE.search(line)
                 if round_match:
                     self.status_var.set(f"第 {round_match.group(1)}/{round_match.group(2)} 轮")
@@ -394,7 +391,7 @@ class ValidatorApp(tk.Tk):
         except OSError:
             pass
 
-    def _open_workbench(self) -> None:
+    def _open_workbench(self, maker: bool = False) -> None:
         """R146: single-source editor / step debugger window (its own rpc child process, independent of batch runs)."""
         existing = getattr(self, "workbench", None)
         if existing is not None:
@@ -402,6 +399,8 @@ class ValidatorApp(tk.Tk):
                 if existing.winfo_exists():
                     existing.lift()
                     existing.focus_force()
+                    if maker and hasattr(existing, "show_maker"):
+                        existing.show_maker()
                     return
             except tk.TclError:
                 pass
@@ -413,14 +412,14 @@ class ValidatorApp(tk.Tk):
             messagebox.showerror("无法打开书源工作台", str(exc))
             return
         input_value = self.file_input_var.get().strip() or self.directory_input_var.get().strip()
-        version = APP_VERSION_CHOICES.get(self.app_version_var.get(), "1.1.1")
         self.workbench = WorkbenchWindow(
             self,
             child_command=child_command,
             input_path=input_value,
-            app_version="1.1.1" if version == "both" else version,
-            timeouts=(max(1, self.quick_timeout_var.get()), max(1, self.source_timeout_var.get())),
+            timeouts=(max(1, self.quick_timeout_var.get()), self.source_timeout_var.get()),
         )
+        if maker and hasattr(self.workbench, "show_maker"):
+            self.workbench.show_maker()
 
     def _open_output(self) -> None:
         if not self.run_output_dir or not self.run_output_dir.exists():
@@ -443,5 +442,46 @@ class ValidatorApp(tk.Tk):
         self.destroy()
 
 
+CLASSIC_NOTICE = "{reason}。\n\n已改用经典界面，功能都能照常使用。"
+
+
+def run_classic(reason: str = "", remember=None) -> None:
+    """The tkinter window.  ``reason``: why the new window was not used; said once per reason."""
+    app = ValidatorApp()
+    if reason and (remember is None or remember("classicNotice") != reason):
+        text = CLASSIC_NOTICE.format(reason=reason)
+        if not getattr(sys, "frozen", False):
+            text += "\n要用新版界面，可以运行本文件夹里的 install_dependencies.ps1 安装所需组件。"
+        messagebox.showinfo("Readori 书源验证工具", text, parent=app)
+        if remember is not None:
+            remember("classicNotice", reason)
+    app.mainloop()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The web window (``app_window.py``); ``--classic`` or a missing WebView2 gives the tkinter window."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test-window" in args:
+        from app_window import self_test
+
+        rest = args[args.index("--self-test-window") + 1:]
+        return self_test(rest[0] if rest else "")
+    if "--classic" in args:
+        run_classic()
+        return 0
+    remember = None
+    try:
+        import app_window
+
+        bridge = app_window.make_bridge()
+        remember = bridge.note
+        reason = app_window.run(bridge)
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong, the classic window still has to open
+        reason = f"新界面启动失败（{type(exc).__name__}）"
+    if reason:
+        run_classic(reason, remember)
+    return 0
+
+
 if __name__ == "__main__":
-    ValidatorApp().mainloop()
+    raise SystemExit(main())

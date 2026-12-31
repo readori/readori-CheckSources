@@ -19,6 +19,7 @@ All times that are shown or written are America/Los_Angeles (``source_edit`` doe
 from __future__ import annotations
 
 import argparse
+import importlib
 import contextlib
 import copy
 import dataclasses
@@ -31,6 +32,7 @@ from typing import Any, Callable
 
 try:  # package import (CLI / PyInstaller) or top-level import (scripts / tests)
     from . import app_profiles, debug_engine, debug_trace, fix_suggester, net_guard, rule_tester, source_edit
+    from . import repair, rule_assist
     from . import validate_source_packages as vsp  # type: ignore[attr-defined]
 except ImportError:  # pragma: no cover - exercised only outside the package
     import app_profiles  # type: ignore[no-redef]
@@ -38,11 +40,29 @@ except ImportError:  # pragma: no cover - exercised only outside the package
     import debug_trace  # type: ignore[no-redef]
     import fix_suggester  # type: ignore[no-redef]
     import net_guard  # type: ignore[no-redef]
+    import repair  # type: ignore[no-redef]
+    import rule_assist  # type: ignore[no-redef]
     import rule_tester  # type: ignore[no-redef]
     import source_edit  # type: ignore[no-redef]
     import validate_source_packages as vsp  # type: ignore[no-redef]
 
-SUBCOMMANDS = ("debug", "test-rule", "fix", "validate-one", "export", "rpc")
+
+def _load_maker_cli() -> Any:
+    """The optional ``make`` add-on (``source_maker.py`` + ``source_maker_cli.py``); ``None`` when it is not shipped.
+    Only "the module is not there" counts as absent: any other import error is a real error and is raised."""
+    name = f"{__package__}.source_maker_cli" if __package__ else "source_maker_cli"
+    try:
+        return importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").rpartition(".")[2] in ("source_maker", "source_maker_cli"):
+            return None
+        raise
+
+
+maker_cli = _load_maker_cli()
+
+SUBCOMMANDS = ("debug", "test-rule", "fix", "validate-one", "export", "rpc") + (
+    (maker_cli.SUBCOMMAND,) if maker_cli is not None else ())
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -51,12 +71,13 @@ EXIT_INTERACTION = 3
 EXIT_TIMEOUT = 4
 EXIT_INTERRUPTED = 130
 
-_STATUS_EXIT = {"pass": EXIT_OK, "fail": EXIT_FAIL, "error": EXIT_FAIL, "needsInteraction": EXIT_INTERACTION,
-                "timeout": EXIT_TIMEOUT, "cancelled": EXIT_INTERRUPTED}
-_VERDICT_EXIT = {"pass": EXIT_OK, "invalid": EXIT_FAIL, "needsInteraction": EXIT_INTERACTION, "timeout": EXIT_TIMEOUT}
+_STATUS_EXIT = {"pass": EXIT_OK, "readable": EXIT_OK, "fail": EXIT_FAIL, "error": EXIT_FAIL, "needsInteraction": EXIT_INTERACTION,
+                "needsAppCheck": EXIT_INTERACTION, "timeout": EXIT_TIMEOUT, "cancelled": EXIT_INTERRUPTED}
+_VERDICT_EXIT = {"pass": EXIT_OK, "readable": EXIT_OK, "invalid": EXIT_FAIL, "needsInteraction": EXIT_INTERACTION,
+                 "needsAppCheck": EXIT_INTERACTION, "timeout": EXIT_TIMEOUT}
 _RULE_SECTIONS = ("ruleSearch", "ruleExplore", "ruleBookInfo", "ruleToc", "ruleContent", "ruleReview")
 _SLIM_KEYS = ("verdict", "verdictZh", "passed", "failureReason", "failureGroupZh", "stages", "responseTimeMs",
-              "stabilityPassCount", "appVersion")
+              "stabilityPassCount")
 _STAGE_LABEL = {"search": "搜索", "detail": "详情", "toc": "目录", "content": "正文", "explore": "发现"}
 
 
@@ -188,13 +209,6 @@ def select_source(sources: list[dict[str, Any]], selector: str | None = None,
     raise CliError(f"没有匹配「{text}」的书源（可用 --index N，序号从 0 开始）")
 
 
-def _version_arg(args: argparse.Namespace) -> str:
-    try:
-        return app_profiles.normalize_app_version(args.app_version)
-    except ValueError as exc:
-        raise CliError(str(exc))
-
-
 @contextlib.contextmanager
 def _network_policy(args: argparse.Namespace):
     previous = net_guard.network_allows_private()
@@ -268,7 +282,6 @@ def _save_raw(session: debug_engine.DebugSession, directory: str | Path) -> None
 
 
 def cmd_debug(args: argparse.Namespace) -> int:
-    version = _version_arg(args)
     sources = _load_sources(args.file)
     _idx, src = select_source(sources, args.source, args.index)
     base_url = vsp.effective_base_url(str(src.get("bookSourceUrl") or ""))
@@ -290,7 +303,7 @@ def cmd_debug(args: argparse.Namespace) -> int:
     try:
         with _network_policy(args):
             result = debug_engine.debug_source(
-                src, args.key, on_event, step=interactive, app_version=version, timeout=args.timeout,
+                src, args.key, on_event, step=interactive, timeout=args.timeout,
                 controller=controller, pick_book=args.pick_book, pick_chapter=args.pick_chapter,
             )
     except KeyboardInterrupt:
@@ -321,7 +334,6 @@ def _read_body(path: str) -> str:
 
 
 def cmd_test_rule(args: argparse.Namespace) -> int:
-    version = _version_arg(args)
     field = args.field
     if field not in rule_tester.FIELD_KIND:
         raise CliError(f"不支持的字段 {field}；可用字段：\n  " + "\n  ".join(sorted(rule_tester.FIELD_KIND)))
@@ -358,7 +370,7 @@ def cmd_test_rule(args: argparse.Namespace) -> int:
                 variables = {}
     with _network_policy(args):
         result = rule_tester.test_rule(
-            src, field, body=body, base_url=base_url, rule=args.rule, item_index=args.item, app_version=version,
+            src, field, body=body, base_url=base_url, rule=args.rule, item_index=args.item,
             variables=variables, offline=not args.online,
         )
     printer = _Printer(args)
@@ -403,13 +415,16 @@ def _stage_line(stages: dict[str, Any]) -> str:
 
 
 def _verdict_line(result: dict[str, Any]) -> str:
-    version = result.get("appVersion") or ""
     if result.get("passed"):
-        head = f"✓ 可用 · App {version}"
+        head = "✓ 可用"
+    elif result.get("verdict") == "readable":
+        head = f"⚠ {_verdict_brief(result)} · 搜索和阅读都正常"
+        if ((result.get("detail") or {}).get("discoveryFailure") or {}).get("appOnly"):
+            head += "，发现以 App 为准"
     else:
         reason = result.get("failureReason") or ""
         group = result.get("failureGroupZh") or ""
-        head = f"✗ {result.get('verdictZh') or '失效'} · App {version}"
+        head = f"✗ {result.get('verdictZh') or '失效'}"
         if reason:
             head += f" · {reason}" + (f"（{group}）" if group else "")
     tail = f" · {result.get('responseTimeMs') or 0} ms"
@@ -420,39 +435,25 @@ def _verdict_line(result: dict[str, Any]) -> str:
 
 
 def cmd_validate_one(args: argparse.Namespace) -> int:
-    raw_version = args.app_version
-    versions = ["1.1.1", "1.1.2"] if raw_version == "both" else [_version_arg(args)]
     sources = _load_sources(args.file)
     _idx, src = select_source(sources, args.source, args.index)
     printer = _Printer(args, enabled=bool(args.trace))
-    results: dict[str, dict[str, Any]] = {}
     try:
         with _network_policy(args):
-            for version in versions:
-                trace = None
-                if args.trace:
-                    trace = debug_engine.DebugSession(on_event=printer.event, app_version=version)
-                results[version] = debug_engine.validate_one(
-                    copy.deepcopy(src), app_version=version, quick_timeout=args.quick_timeout,
-                    source_timeout=args.source_timeout, rounds=args.rounds, trace=trace,
-                )
+            trace = debug_engine.DebugSession(on_event=printer.event) if args.trace else None
+            result = debug_engine.validate_one(
+                copy.deepcopy(src), quick_timeout=args.quick_timeout,
+                source_timeout=args.source_timeout, rounds=args.rounds, trace=trace,
+            )
     except KeyboardInterrupt:
         _err("■ 已停止")
         return EXIT_INTERRUPTED
     printer_line = _Printer(args)
     if not printer_line.jsonl:
-        for version in versions:
-            printer_line.line(_verdict_line(results[version]))
-        if len(versions) == 2:
-            printer_line.line("两版结论：" + app_profiles.compatibility_label(
-                results["1.1.1"]["verdict"], results["1.1.2"]["verdict"]))
-    code = max((_VERDICT_EXIT.get(r["verdict"], EXIT_FAIL) for r in results.values()),
-               key=lambda c: {EXIT_OK: 0, EXIT_FAIL: 1, EXIT_INTERACTION: 2, EXIT_TIMEOUT: 3}.get(c, 1))
-    data: dict[str, Any] = {"results": {v: slim_validation(r) for v, r in results.items()}, "exitCode": code}
-    if len(versions) == 1:
-        data.update(slim_validation(results[versions[0]]) or {})
-    else:
-        data["compatibility"] = app_profiles.compatibility_label(results["1.1.1"]["verdict"], results["1.1.2"]["verdict"])
+        printer_line.line(_verdict_line(result))
+        printer_line.line(app_profiles.APP_RULES_TEXT)
+    code = _VERDICT_EXIT.get(result["verdict"], EXIT_FAIL)
+    data: dict[str, Any] = {**(slim_validation(result) or {}), "exitCode": code}
     printer_line.summary(args, data)
     return code
 
@@ -486,7 +487,6 @@ def _comment_block(source: dict[str, Any]) -> str | None:
 
 
 def cmd_fix(args: argparse.Namespace) -> int:
-    version = _version_arg(args)
     sources = _load_sources(args.file)
     _idx, src = select_source(sources, args.source, args.index)
     base_url = vsp.effective_base_url(str(src.get("bookSourceUrl") or ""))
@@ -504,20 +504,20 @@ def cmd_fix(args: argparse.Namespace) -> int:
     try:
         with _network_policy(args):
             result = debug_engine.debug_source(
-                copy.deepcopy(src), args.key, printer.event, app_version=version, timeout=args.timeout,
+                copy.deepcopy(src), args.key, printer.event, timeout=args.timeout,
                 controller=controller,
             )
             session = result.session
             if args.save_raw:
                 _save_raw(session, args.save_raw)
-            suggestions = fix_suggester.suggest(src, session, keep_source_url=args.keep_source_url, app_version=version)
+            suggestions = fix_suggester.suggest(src, session, keep_source_url=args.keep_source_url)
             previews: dict[str, dict[str, Any]] = {}
             for suggestion in suggestions:
                 if not suggestion.patch or suggestion.preview_kind == "none":
                     continue
                 online = bool(args.online_preview) and suggestion.preview_kind == "online"
                 try:
-                    outcome = fix_suggester.preview(src, suggestion, session, online=online, app_version=version)
+                    outcome = fix_suggester.preview(src, suggestion, session, online=online)
                 except Exception as exc:  # noqa: BLE001
                     outcome = {"ok": False, "summary": f"预览失败：{type(exc).__name__}: {exc}", "apply_allowed": False}
                 previews[suggestion.id] = outcome
@@ -530,13 +530,13 @@ def cmd_fix(args: argparse.Namespace) -> int:
             if args.revalidate:
                 if doc.changed:
                     compare = debug_engine.compare_sources(
-                        doc.original, doc.working, app_version=version, quick_timeout=args.quick_timeout,
+                        doc.original, doc.working, quick_timeout=args.quick_timeout,
                         source_timeout=args.source_timeout)
                     doc.before_result, doc.after_result = slim_validation(compare["before"]), slim_validation(compare["after"])
                     compare_data = {"before": doc.before_result, "after": doc.after_result, "rows": compare["rows"],
                                     "changed": compare["changed"]}
                 else:
-                    before = debug_engine.validate_one(copy.deepcopy(src), app_version=version,
+                    before = debug_engine.validate_one(copy.deepcopy(src),
                                                        quick_timeout=args.quick_timeout, source_timeout=args.source_timeout)
                     doc.before_result = slim_validation(before)
     except KeyboardInterrupt:
@@ -554,7 +554,7 @@ def cmd_fix(args: argparse.Namespace) -> int:
         entry = doc.to_entry()
         if exported:
             entry["comment"] = _comment_block(exported[0])
-        report = source_edit.build_fix_report([entry], app_version=version, keep_source_url=args.keep_source_url)
+        report = source_edit.build_fix_report([entry], keep_source_url=args.keep_source_url)
         if not args.dry_run:
             _write_text(out_path, source_edit.dumps_sources(exported) + "\n")
             _write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
@@ -636,11 +636,17 @@ def _fix_exit_code(result: debug_engine.DebugResult, doc: source_edit.SourceDocu
     return _STATUS_EXIT.get(result.status, EXIT_FAIL)
 
 
+def _job_status(result: dict[str, Any]) -> str:
+    return result["verdict"] if result.get("verdict") in ("pass", "readable") else "fail"
+
+
 def _verdict_brief(result: dict[str, Any] | None, fallback: str = "未知") -> str:
     if not result:
         return fallback
     if result.get("passed"):
         return "可用"
+    if result.get("verdict") == "readable":
+        return f"可以阅读，{result.get('failureGroupZh') or '发现失效'}"
     reason = result.get("failureReason") or ""
     return f"{result.get('verdictZh') or '失效'}" + (f"（{reason}）" if reason else "")
 
@@ -683,7 +689,6 @@ def _apply_report_changes(doc: source_edit.SourceDocument, changes: list[dict[st
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    version = _version_arg(args)
     sources = _load_sources(args.file)
     if args.source or args.index is not None:
         _idx, picked = select_source(sources, args.source, args.index)
@@ -721,7 +726,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             skipped += _apply_report_changes(doc, list(item.get("changes") or []))
             doc.before_result, doc.after_result = item.get("before"), item.get("after")
         docs.append(doc)
-    exported = source_edit.export_sources(docs, only_changed=args.only_changed, only_passed=args.only_passed,
+    exported = source_edit.export_sources(docs, only_changed=args.only_changed, only_passed=args.only_passed, include_readable=not args.exclude_readable,
                                           keep_source_url=args.keep_source_url, stamp=True)
     for line in skipped:
         _err(f"⚠ 跳过无法应用的改动 {line}")
@@ -730,12 +735,11 @@ def cmd_export(args: argparse.Namespace) -> int:
     printer = _Printer(args)
     if not exported:
         printer.line("没有符合条件的书源可导出，未写文件")
-        printer.summary(args, {"count": 0, "written": None, "exitCode": EXIT_FAIL, "appVersion": version})
+        printer.summary(args, {"count": 0, "written": None, "exitCode": EXIT_FAIL})
         return EXIT_FAIL
     _write_text(out_path, source_edit.dumps_sources(exported) + "\n")
     printer.line(f"已导出 {len(exported)} 条书源 → {out_path}")
-    printer.summary(args, {"count": len(exported), "written": str(out_path), "skipped": skipped, "exitCode": EXIT_OK,
-                           "appVersion": version})
+    printer.summary(args, {"count": len(exported), "written": str(out_path), "skipped": skipped, "exitCode": EXIT_OK})
     return EXIT_OK
 
 
@@ -763,14 +767,14 @@ class RpcServer:
     their own thread so ``cancel`` / ``resume`` stay responsive.  Documents live in the session under
     ``sourceKey`` = ``"s<index>"`` (index into the loaded list).
 
-    Methods: load, edit (get / set / delete / undo / redo / reset / replace / restore), debug, resume, cancel, validate,
-    compare, suggest, preview, apply_suggestion, test_rule, raw, raw_get, export, ping, shutdown.
+    Methods: load, labels, relabel, edit (get / set / delete / undo / redo / reset / replace / restore), debug, resume, cancel, validate,
+    compare, suggest, preview, apply_suggestion, test_rule, rule_syntax, rule_check, raw, raw_get, export, ping, shutdown.
     """
 
-    JOB_METHODS = ("debug", "validate", "compare")
-    INLINE_METHODS = ("load", "edit", "resume", "cancel", "apply_suggestion", "raw", "raw_get", "export", "ping",
-                      "shutdown")
-    THREAD_METHODS = ("test_rule", "suggest", "preview")
+    JOB_METHODS = ("debug", "validate", "compare", repair.RPC_METHOD) + getattr(maker_cli, "JOB_METHODS", ())
+    INLINE_METHODS = ("load", "edit", "labels", "relabel", "resume", "cancel", "apply_suggestion", "raw", "raw_get", "export", "ping",
+                      "shutdown", "rule_syntax", "rule_check") + ((maker_cli.CONTINUE_METHOD, maker_cli.FETCHED_METHOD) if maker_cli is not None else ())
+    THREAD_METHODS = ("test_rule", "suggest", "preview") + getattr(maker_cli, "THREAD_METHODS", ())
 
     def __init__(self, emit: Callable[[dict[str, Any]], None]) -> None:
         self._emit = emit
@@ -841,14 +845,14 @@ class RpcServer:
                 self.reply(rid, error="正在运行")
                 return
             try:
-                if kind == "debug":
-                    debug_engine.parse_debug_key(str(params.get("key") or ""), "")
-                version = str(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
-                if not (kind == "validate" and version == "both"):
-                    app_profiles.normalize_app_version(version)
-                if kind == "compare" and version == "both":
-                    raise ValueError("对比请选择具体的 App 版本（1.1.1 或 1.1.2）")
-                self._doc(params)  # fail early for an unknown source
+                if kind in getattr(maker_cli, "JOB_METHODS", ()):
+                    maker_cli.check_rpc_params(params, kind)  # the add-on's jobs need no loaded source
+                elif kind == repair.RPC_METHOD:
+                    repair.Session(str(params.get("dir") or ""))  # fail early for an unreadable folder
+                else:
+                    if kind == "debug":
+                        debug_engine.parse_debug_key(str(params.get("key") or ""), "")
+                    self._doc(params)  # fail early for an unknown source
             except (ValueError, KeyError) as exc:
                 self.reply(rid, error=str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
                 return
@@ -954,6 +958,45 @@ class RpcServer:
                 raise ValueError(f"未知编辑操作：{op}")
             return self._state(key)
 
+    def m_rule_syntax(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What the rule boxes suggest while typing (``rule_assist.SYNTAX``) and the kind of every field."""
+        return rule_assist.syntax()
+
+    def m_rule_check(self, params: dict[str, Any]) -> dict[str, Any]:
+        """``{"field", "rule", "required"?}`` -> ``{"issues": [{code, level, text, fix?}]}``, without a page."""
+        return {"issues": rule_assist.check(str(params.get("field") or ""), params.get("rule"), required=params.get("required") is True)}
+
+    def m_labels(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The groups and the App's tags of all loaded sources, with the number of sources that have each."""
+        with self.lock:
+            docs = list(self.docs.values())
+            return {"groups": source_edit.label_counts(docs, source_edit.GROUP_PATH),
+                    "tags": source_edit.label_counts(docs, source_edit.TAG_PATH),
+                    "statusNames": sorted(app_profiles.STATUS_GROUPS), "tagStatusWords": list(source_edit.TAG_STATUS_WORDS)}
+
+    def m_relabel(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Rename, merge or take off groups / tags in all loaded sources: ``{"groups": {old: new | null}, "tags": {...}}``.
+        One undo step per source; nothing changes when a name is refused.  ``{"values": {key: {path: text | null}}}`` puts an
+        earlier answer back (after the child process was restarted).  Answer: ``{"changed": {key: {path: text | null}}, "same": [key, …]}``;
+        ``same``: the changed sources that are now exactly what was imported."""
+        paths = (source_edit.GROUP_PATH, source_edit.TAG_PATH, source_edit.COMMENT_PATH)
+        with self.lock:
+            wanted: dict[str, dict[str, str | None]] = {}
+            if isinstance(params.get("values"), dict):
+                for key, values in params["values"].items():
+                    self._doc({"sourceKey": key})
+                    wanted[key] = {path: values[path] for path in paths if path in values}
+            else:
+                groups = source_edit.check_label_edits(source_edit.GROUP_PATH, params.get("groups"))
+                tags = source_edit.check_label_edits(source_edit.TAG_PATH, params.get("tags"))
+                wanted = {key: changes for key, doc in self.docs.items()
+                          if (changes := source_edit.label_changes(doc.working, groups, tags))}
+            for key, values in wanted.items():
+                self.docs[key].apply(
+                    [{"op": "set" if text else "delete", "path": path, "new": text} for path, text in values.items()],
+                    reason="批量编辑标签" if list(values) == [source_edit.TAG_PATH] else "批量编辑分组")
+            return {"changed": wanted, "same": [key for key in wanted if not self.docs[key].changed]}
+
     def m_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         job = self.job
         if job is None:
@@ -971,15 +1014,14 @@ class RpcServer:
     # jobs ---------------------------------------------------------------------
     def m_debug(self, job: _Job, params: dict[str, Any]) -> dict[str, Any]:
         working = self._working(params)
-        version = app_profiles.normalize_app_version(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
         session = debug_engine.DebugSession(on_event=lambda event: self.emit({"id": job.id, "event": event}),
-                                            controller=job.controller, app_version=version)
+                                            controller=job.controller)
         key = str(params.get("sourceKey") or "")
         with self.lock:
             self.sessions[key] = session
             self.suggestions.pop(key, None)
         result = debug_engine.debug_source(
-            working, str(params.get("key") or ""), None, step=bool(params.get("step")), app_version=version,
+            working, str(params.get("key") or ""), None, step=bool(params.get("step")),
             timeout=int(params.get("timeout") or 60), controller=job.controller,
             pick_book=int(params.get("pickBook") or 0), pick_chapter=int(params.get("pickChapter") or 0),
             session=session,
@@ -990,53 +1032,39 @@ class RpcServer:
 
     def m_validate(self, job: _Job, params: dict[str, Any]) -> dict[str, Any]:
         working = self._working(params)
-        raw_version = str(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
-        versions = ["1.1.1", "1.1.2"] if raw_version == "both" else [raw_version]
-        results: dict[str, dict[str, Any]] = {}
-        for version in versions:
-            trace = None
-            if params.get("trace", True):
-                trace = debug_engine.DebugSession(
-                    on_event=lambda event: self.emit({"id": job.id, "event": event}),
-                    controller=job.controller, app_version=version)
-            results[version] = debug_engine.validate_one(
-                copy.deepcopy(working), app_version=version, quick_timeout=int(params.get("quickTimeout") or 8),
-                source_timeout=int(params.get("sourceTimeout") or 60), rounds=int(params.get("rounds") or 1), trace=trace,
-            )
-            if job.controller.cancelled:
-                raise debug_trace.DebugCancelled()
-        slim = {version: slim_validation(item) for version, item in results.items()}
-        payload: dict[str, Any] = {"status": "pass" if all(r["passed"] for r in results.values()) else "fail",
-                                   "ok": all(r["passed"] for r in results.values()), "message": "", "results": slim}
-        if len(versions) == 1:
-            payload["result"] = slim[versions[0]]
-            payload["message"] = _verdict_line(results[versions[0]])
-            with self.lock:
-                doc = self._doc(params)
-                if doc.changed:
-                    doc.after_result = slim[versions[0]]
-                else:
-                    doc.before_result = slim[versions[0]]
-        else:
-            payload["compatibility"] = app_profiles.compatibility_label(results["1.1.1"]["verdict"],
-                                                                         results["1.1.2"]["verdict"])
-            payload["message"] = payload["compatibility"]
-        return payload
+        trace = None
+        if params.get("trace", True):
+            trace = debug_engine.DebugSession(on_event=lambda event: self.emit({"id": job.id, "event": event}),
+                                              controller=job.controller)
+        result = debug_engine.validate_one(
+            copy.deepcopy(working), quick_timeout=int(params.get("quickTimeout") or 8),
+            source_timeout=int(params.get("sourceTimeout") or -1), rounds=int(params.get("rounds") or 1), trace=trace,
+        )
+        if job.controller.cancelled:
+            raise debug_trace.DebugCancelled()
+        slim = slim_validation(result)
+        with self.lock:
+            doc = self._doc(params)
+            if doc.changed:
+                doc.after_result = slim
+            else:
+                doc.before_result = slim
+        return {"status": _job_status(result), "ok": bool(result["passed"]),
+                "message": _verdict_line(result), "result": slim}
 
     def m_compare(self, job: _Job, params: dict[str, Any]) -> dict[str, Any]:
         working = self._working(params)
         with self.lock:
             original = copy.deepcopy(self._doc(params).original)
-        version = app_profiles.normalize_app_version(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
         compare = debug_engine.compare_sources(
-            original, working, app_version=version, quick_timeout=int(params.get("quickTimeout") or 8),
-            source_timeout=int(params.get("sourceTimeout") or 60), rounds=int(params.get("rounds") or 1),
+            original, working, quick_timeout=int(params.get("quickTimeout") or 8),
+            source_timeout=int(params.get("sourceTimeout") or -1), rounds=int(params.get("rounds") or 1),
         )
         before, after = slim_validation(compare["before"]), slim_validation(compare["after"])
         with self.lock:
             doc = self._doc(params)
             doc.before_result, doc.after_result = before, after
-        return {"status": "pass" if compare["after"]["passed"] else "fail", "ok": bool(compare["after"]["passed"]),
+        return {"status": _job_status(compare["after"]), "ok": bool(compare["after"]["passed"]),
                 "message": f"修复前：{_verdict_brief(before)} → 修复后：{_verdict_brief(after)}",
                 "before": before, "after": after, "rows": compare["rows"], "elapsedMs": compare["elapsedMs"],
                 "changed": compare["changed"]}
@@ -1058,7 +1086,6 @@ class RpcServer:
         field = str(params.get("field") or "")
         if field not in rule_tester.FIELD_KIND:
             raise ValueError(f"不支持的字段：{field}")
-        version = app_profiles.normalize_app_version(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
         rule = params.get("rule")
         rule = str(rule) if rule not in (None, "") else None
         item = int(params.get("itemIndex") or 0)
@@ -1066,25 +1093,23 @@ class RpcServer:
         session = self._session(params) if (params.get("rawId") is not None or params.get("body") is None) else None
         if params.get("body") is not None:
             result = rule_tester.test_rule(working, field, body=str(params["body"]), base_url=str(params.get("baseUrl") or ""),
-                                           rule=rule, item_index=item, app_version=version, offline=not online)
+                                           rule=rule, item_index=item, offline=not online)
         elif params.get("rawId") is not None:
             entry = session.raw.get(params["rawId"])  # type: ignore[union-attr]
             if entry is None:
                 raise ValueError(f"没有这条原始响应：{params['rawId']}")
             result = rule_tester.test_rule(working, field, body=entry.body or "", base_url=entry.final_url or entry.url,
-                                           rule=rule, item_index=item, app_version=version,
+                                           rule=rule, item_index=item,
                                            variables=session.variables, offline=not online)  # type: ignore[union-attr]
         else:
             result = rule_tester.test_rule_on_session(working, session, field, rule=rule, item_index=item,
-                                                      app_version=version, online=online)
+                                                      online=online)
         return result.to_dict()
 
     def m_suggest(self, params: dict[str, Any]) -> dict[str, Any]:
         working = self._working(params)
         session = self._session(params)
-        version = app_profiles.normalize_app_version(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
-        suggestions = fix_suggester.suggest(working, session, keep_source_url=bool(params.get("keepSourceUrl")),
-                                            app_version=version)
+        suggestions = fix_suggester.suggest(working, session, keep_source_url=bool(params.get("keepSourceUrl")))
         with self.lock:
             self.suggestions[str(params.get("sourceKey") or "")] = {s.id: s for s in suggestions}
         return {"suggestions": [s.to_dict() for s in suggestions]}
@@ -1101,8 +1126,7 @@ class RpcServer:
         working = self._working(params)
         session = self._session(params)
         suggestion = self._suggestion(params)
-        version = app_profiles.normalize_app_version(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
-        outcome = fix_suggester.preview(working, suggestion, session, online=online, app_version=version)
+        outcome = fix_suggester.preview(working, suggestion, session, online=online)
         return json.loads(json.dumps(outcome, default=_json_default))
 
     def m_preview(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1132,14 +1156,17 @@ class RpcServer:
     def m_export(self, params: dict[str, Any]) -> dict[str, Any]:
         keys = params.get("sourceKeys")
         with self.lock:
-            docs = [self.docs[k] for k in keys] if keys else [self.docs[k] for k in sorted(self.docs, key=lambda x: int(x[1:]))]
+            keys = keys or sorted(self.docs, key=lambda x: int(x[1:]))
+            also = set(params.get("alsoKeys") or [])  # sources made here: they go out although nothing was changed since
             keep = bool(params.get("keepSourceUrl"))
             only_changed = bool(params.get("onlyChanged", True))
             only_passed = bool(params.get("onlyPassed"))
             exported: list[dict[str, Any]] = []
             entries: list[dict[str, Any]] = []
-            for doc in docs:
-                one = source_edit.export_sources([doc], only_changed=only_changed, only_passed=only_passed,
+            for key in keys:
+                doc = self.docs[key]
+                one = source_edit.export_sources([doc], only_changed=only_changed and key not in also, only_passed=only_passed,
+                                                 include_readable=params.get("includeReadable") is not False,
                                                  keep_source_url=keep, stamp=bool(params.get("stamp", True)))
                 if not one:
                     continue
@@ -1147,9 +1174,7 @@ class RpcServer:
                 entry = doc.to_entry()
                 entry["comment"] = _comment_block(one[0]) if doc.changed else ""
                 entries.append(entry)
-            version = str(params.get("appVersion") or app_profiles.DEFAULT_APP_VERSION)
-            report = source_edit.build_fix_report(entries, app_version=version if version in app_profiles.APP_PROFILES else
-                                                  app_profiles.DEFAULT_APP_VERSION, keep_source_url=keep)
+            report = source_edit.build_fix_report(entries, keep_source_url=keep)
         written: dict[str, str] = {}
         if exported and params.get("path"):
             _write_text(Path(str(params["path"])), source_edit.dumps_sources(exported) + "\n")
@@ -1182,6 +1207,12 @@ def _patch_between(current: dict[str, Any], target: dict[str, Any]) -> list[dict
 
 _ORIGINAL_STDOUT: Any = None
 _PROTOCOL_STREAM: Any = None
+
+
+repair.register(RpcServer)
+if maker_cli is not None:
+    # the add-on's job; without the add-on the method does not exist and the request is an unknown method
+    maker_cli.register(RpcServer)
 
 
 def run_rpc(stdin: Any = None, stdout: Any = None) -> int:
@@ -1229,14 +1260,12 @@ def run_rpc(stdin: Any = None, stdout: Any = None) -> int:
 # Argument parsing / entry point
 # ---------------------------------------------------------------------------
 
-def _common(parser: argparse.ArgumentParser, *, both: bool = False, with_file: bool = True) -> None:
+def _common(parser: argparse.ArgumentParser, *, with_file: bool = True) -> None:
     if with_file:
         parser.add_argument("file", help="书源 JSON / JSON5 文件")
     parser.add_argument("--source", default=None, help="书源 URL 或名称（先精确 URL → 规范化 URL → 精确名称 → 名称子串）")
     parser.add_argument("--index", type=int, default=None, help="书源在文件里的序号（从 0 开始）")
-    parser.add_argument("--app-version", choices=("1.1.1", "1.1.2") + (("both",) if both else ()),
-                        default=app_profiles.DEFAULT_APP_VERSION,
-                        help="模拟的 App 版本（默认 1.1.1" + ("；both = 两版各跑一次" if both else "") + "）")
+    parser.add_argument("--app-version", default=None, help=argparse.SUPPRESS)  # accepted and ignored: old scripts still pass it
     parser.add_argument("--jsonl", action="store_true", help="stdout 每行输出一个 JSON 事件")
     parser.add_argument("--json", action="store_true", help="结束时输出一个摘要 JSON（单独使用时日志改走 stderr）")
     parser.add_argument("--block-private-network", action="store_true",
@@ -1281,7 +1310,7 @@ def build_parser() -> argparse.ArgumentParser:
     fix.add_argument("--revalidate", action="store_true", help="应用后重新校验并对比修复前后")
     fix.add_argument("--keep-source-url", action="store_true", help="域名迁移时不改 bookSourceUrl（保持 App 里的书源主键）")
     fix.add_argument("--quick-timeout", type=int, default=8, help="重新校验的快速扫描秒数")
-    fix.add_argument("--source-timeout", type=int, default=60, help="重新校验的完整验证秒数")
+    fix.add_argument("--source-timeout", type=int, default=-1, help="重新校验的完整验证秒数（默认与 App 相同）")
     fix.add_argument("--out", default=None, help="修复后书源输出文件；缺省 <输入>.fixed.json")
     fix.add_argument("--report", default=None, help="fix-report.json 路径；缺省与 --out 同目录")
     fix.add_argument("--dry-run", action="store_true", help="只显示将做的改动，不写任何文件")
@@ -1289,9 +1318,9 @@ def build_parser() -> argparse.ArgumentParser:
     fix.add_argument("--save-raw", metavar="DIR", default=None, help="保存调试时的原始响应")
 
     one = sub.add_parser("validate-one", help="按批量流水线校验单个书源")
-    _common(one, both=True)
+    _common(one)
     one.add_argument("--quick-timeout", type=int, default=8, help="快速扫描硬截止秒数（默认 8）")
-    one.add_argument("--source-timeout", type=int, default=60, help="完整验证硬截止秒数（默认 60）")
+    one.add_argument("--source-timeout", type=int, default=-1, help="完整验证硬截止秒数（默认与 App 相同）")
     one.add_argument("--rounds", type=int, default=1, help="稳定复测总轮次（默认 1）")
     one.add_argument("--trace", action="store_true", help="打印调试事件")
 
@@ -1299,11 +1328,14 @@ def build_parser() -> argparse.ArgumentParser:
     _common(export)
     export.add_argument("--from-report", default=None, help="fix-report.json；把里面的改动应用到对应书源再导出")
     export.add_argument("--only-changed", action="store_true", help="只导出有改动的书源")
-    export.add_argument("--only-passed", action="store_true", help="只导出修复后通过的书源")
+    export.add_argument("--only-passed", action="store_true", help=f"只导出修复后可用的书源（含「{app_profiles.READABLE_ZH}」）")
+    export.add_argument("--exclude-readable", action="store_true", help=f"与 --only-passed 一起用：不含「{app_profiles.READABLE_ZH}」的书源")
     export.add_argument("--keep-source-url", action="store_true", help="保持原 bookSourceUrl")
     export.add_argument("--out", default=None, help="输出文件；缺省 <输入>.export.json")
 
     sub.add_parser("rpc", help="JSON-lines 服务（供桌面工作台使用）")
+    if maker_cli is not None:
+        maker_cli.add_parser(sub)
     return parser
 
 
@@ -1314,6 +1346,8 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "validate-one": cmd_validate_one,
     "export": cmd_export,
 }
+if maker_cli is not None:
+    _COMMANDS[maker_cli.SUBCOMMAND] = maker_cli.cmd_make
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1328,6 +1362,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "rpc":
         return run_rpc()
     vsp.configure_stdio_encoding()
+    if getattr(args, "app_version", None) is not None:
+        _err(app_profiles.APP_VERSION_OPTION_NOTICE)
     try:
         return _COMMANDS[args.command](args)
     except CliError as exc:

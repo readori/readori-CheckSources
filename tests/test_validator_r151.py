@@ -1,8 +1,8 @@
 """R151: the discovery candidate's detail / TOC / content chain (App parity) and an `@js:` / `<js>` explore URL (offline).
 
 E1  BookSourceValidator.doCheckSource / validateCandidate (BookSourceValidator.swift:2276-2550): the first search book and the
-    first discovery book are BOTH candidates; every candidate runs detail -> first TOC page -> first chapter content and ANY
-    failure fails the source. appendCandidate dedupes by the lower-cased trimmed URL part of `url,{options}`.
+    first discovery book are BOTH candidates; every candidate runs detail -> first TOC page -> first chapter content. R339: the
+    discovery comes after the search book was read, and its failure leaves the source readable. appendCandidate dedupes by the lower-cased trimmed URL part of `url,{options}`.
 E2  BookSourceEngine+Flagship.swift:149-196 explore(): a built URL that is still `@js:` / `<js>…</js>` is evaluated locally
     (no request, no login check); a script error throws (js失效); a JSONP body is unwrapped before the list is parsed.
 
@@ -16,6 +16,7 @@ from typing import Any, Callable
 import pytest
 import requests
 
+from validator import app_profiles
 from validator import validate_source_packages as vsp
 
 BASE = "https://example.test"
@@ -119,13 +120,12 @@ def test_both_chains_good_pass_and_each_candidate_runs_with_its_own_variables(mo
     json.dumps(detail["exploreCandidate"])  # serialisable (it ships in the report)
 
 
-def test_discovery_toc_failure_fails_the_source_with_the_discovery_toc_group(monkeypatch) -> None:
+def test_discovery_toc_failure_is_readable_with_the_discovery_toc_group(monkeypatch) -> None:
     """App validateCandidate: an empty first TOC page of the discovery book -> `发现目录失效` (exploreTocFailed); the
     search candidate's `stages` stay all True."""
     _install(monkeypatch, **{"/book/e": _book_page("E", "/c/e1", with_toc=False)})
     outcome, record, detail = _validate(_source())
-    assert not outcome.passed and record is None
-    assert outcome.reason == "explore toc failed"
+    assert outcome.passed and record is not None and record["customTag"] == app_profiles.READABLE_TAG
     assert detail["failureReason"] == "explore toc failed" and detail["failureGroup"] == "发现目录失效"
     assert detail["stages"] == {"search": True, "detail": True, "toc": True, "content": True}
     assert detail["exploreCandidate"]["stages"] == {"detail": True, "toc": False, "content": False}
@@ -133,11 +133,11 @@ def test_discovery_toc_failure_fails_the_source_with_the_discovery_toc_group(mon
     assert detail.get("ok") is not True
 
 
-def test_discovery_content_failure_fails_the_source_with_the_discovery_content_group(monkeypatch) -> None:
+def test_discovery_content_failure_is_readable_with_the_discovery_content_group(monkeypatch) -> None:
     """Empty first chapter text of the discovery book -> `发现正文失效` (exploreContentFailed)."""
     _install(monkeypatch, **{"/c/e1": '<div id="c">   </div>'})
     outcome, record, detail = _validate(_source())
-    assert not outcome.passed and record is None
+    assert outcome.passed and record is not None and record["customTag"] == app_profiles.READABLE_TAG
     assert detail["failureReason"] == "explore content failed" and detail["failureGroup"] == "发现正文失效"
     assert detail["stages"]["content"] is True
     assert detail["exploreCandidate"]["stages"] == {"detail": True, "toc": True, "content": False}
@@ -145,28 +145,31 @@ def test_discovery_content_failure_fails_the_source_with_the_discovery_content_g
     assert detail["exploreCandidate"]["contentPreviewChars"] == 0
 
 
-def test_discovery_detail_error_json_fails_the_source_as_a_site_failure(monkeypatch) -> None:
-    """validateCandidate: a detail error is classifyError(error) - not a script error -> `网站失效`; the error text of the
-    detail stage is kept."""
+def test_discovery_detail_error_json_is_a_broken_discovery(monkeypatch) -> None:
+    """validateCandidate: a detail error is classifyError(error) - not a script error -> `网站失效`, which R339 calls 发现失效;
+    the error text of the detail stage is kept."""
     body = json.dumps({"success": False, "msg": "denied"})
     _install(monkeypatch, **{"/book/e": body})
-    outcome, record, detail = _validate(_source())
-    assert not outcome.passed and record is None
-    assert detail["failureReason"] == "explore detail failed" and detail["failureGroup"] == "网站失效"
+    src = _source()
+    src["ruleBookInfo"] = {**src["ruleBookInfo"], "name": "h1@text"}  # nothing usable can be read from the error body
+    outcome, record, detail = _validate(src)
+    assert outcome.passed and record is not None and record["customTag"] == app_profiles.READABLE_TAG
+    assert detail["failureReason"] == "explore detail failed" and detail["failureGroup"] == "发现失效"
+    assert detail["discoveryFailure"]["cause"] == "网站失效"
     assert detail["error"] == "denied"
     assert detail["exploreCandidate"]["stages"] == {"detail": False, "toc": False, "content": False}
     assert detail["stages"]["content"] is True
 
 
-def test_discovery_detail_script_error_is_a_js_failure(monkeypatch) -> None:
+def test_discovery_detail_script_error_is_a_broken_discovery(monkeypatch) -> None:
     """A source-script exception in the discovery book's detail rules is `js失效` (classifyError: RuleScriptError),
     reported against the explore chain stage."""
     _install(monkeypatch)
     src = _source()
     src["ruleBookInfo"] = {"name": '{{ java.get("tag") == "E-TAG" ? (function(){ throw new Error("explore-only") })() : java.get("tag") }}'}
     outcome, record, detail = _validate(src)
-    assert not outcome.passed and record is None
-    assert detail["failureReason"] == "js error" and detail["failureGroup"] == "js失效"
+    assert outcome.passed and record is not None and record["customTag"] == app_profiles.READABLE_TAG
+    assert detail["failureReason"] == "js error" and detail["failureGroup"] == "发现失效" and detail["discoveryFailure"]["cause"] == "js失效"
     assert detail["failedStage"] == "explore detail"
     assert "explore-only" in detail["error"]
     assert detail["stages"]["content"] is True  # the search candidate had passed
@@ -228,36 +231,33 @@ def test_fetch_book_candidates_keeps_its_signature_and_exposes_the_candidate_on_
     _install(monkeypatch)
     src = _source()
     runtime = vsp.make_runtime(src)
-    result = vsp.fetch_book_candidates(requests.Session(), src, runtime)
+    result = vsp.fetch_book_candidates(requests.Session(), src, runtime, modes=("explore",))
     assert isinstance(result, tuple) and len(result) == 2
     urls, base = result
-    assert urls == [f"{BASE}/book/s"] and isinstance(base, str)
+    assert urls == [f"{BASE}/book/e"] and isinstance(base, str)
     candidate = runtime.explore_candidate
-    assert candidate["bookUrl"] == f"{BASE}/book/e" and candidate["reused"] is False
+    assert candidate["bookUrl"] == f"{BASE}/book/e"
     assert candidate["variables"].get("tag") == "E-TAG" and candidate["base"].startswith(BASE)
-    # the search item's variables stay on the runtime, the discovery item's do not overwrite them
-    assert (runtime.variables or {}).get("tag") == "S-TAG"
     # a second call starts clean (no stale candidate when the explore pass is not run)
-    vsp.fetch_book_candidates(requests.Session(), src, runtime, modes=("search",))
+    vsp.fetch_book_candidates(requests.Session(), src, runtime)
     assert runtime.explore_candidate is None
+    assert (runtime.variables or {}).get("tag") == "S-TAG"
 
 
-def test_quick_scan_does_not_run_the_chain_and_the_seed_carries_the_candidate(monkeypatch) -> None:
-    """Quick scan only does the entry checks; its seed carries the discovery candidate (serialisable), so the full
-    validation runs the explore chain without fetching the discovery list or the search again."""
+def test_quick_scan_only_searches_and_the_full_check_opens_the_discovery_once(monkeypatch) -> None:
+    """R339: the quick scan stops at the search; the full validation uses its seed and opens the discovery after the last chapter."""
     site = _install(monkeypatch)
     src = _source()
     passed, seed, quick_detail = vsp.quick_scan_single_source(src)
     assert passed and seed is not None
     assert site.requested("/book/e") == 0 and site.requested("/c/e1") == 0 and site.requested("/book/s") == 0
-    assert seed["exploreCandidate"]["bookUrl"] == f"{BASE}/book/e"
-    assert seed["exploreCandidate"]["variables"]["tag"] == "E-TAG"
-    json.dumps(seed["exploreCandidate"])
+    assert site.requested("/explore") == 0 and "exploreCandidate" not in seed
 
     site.log.clear()
     outcome, record, detail = _validate(src, seed)
     assert outcome.passed and record is not None
-    assert site.requested("/explore") == 0 and site.requested(SEARCH_PATH) == 0
+    assert site.requested("/explore") == 1 and site.requested(SEARCH_PATH) == 0
+    assert site.log.index("/explore") > site.log.index("/c/s1")
     assert site.requested("/c/e1") == 1 and site.requested("/c/s1") == 1
     assert detail["exploreCandidate"]["detailBookName"] == "E-TAG"
     assert detail["detailBookName"] == "S-TAG"
@@ -269,19 +269,9 @@ def test_seeded_validation_reports_a_discovery_toc_failure(monkeypatch) -> None:
     passed, seed, _detail = vsp.quick_scan_single_source(src)
     assert passed and seed is not None
     outcome, record, detail = _validate(src, seed)
-    assert not outcome.passed and record is None
+    assert outcome.passed and record is not None and record["customTag"] == app_profiles.READABLE_TAG
     assert detail["failureReason"] == "explore toc failed" and detail["failureGroup"] == "发现目录失效"
     assert site.requested(SEARCH_PATH) == 1  # only the quick scan searched
-
-
-def test_seeded_validation_of_a_seed_without_a_candidate_has_no_discovery_chain(monkeypatch) -> None:
-    site = _install(monkeypatch)
-    src = _source()
-    passed, seed, _detail = vsp.quick_scan_single_source(src)
-    assert passed and seed is not None
-    seed = {**seed, "exploreCandidate": None}
-    outcome, _record, detail = _validate(src, seed)
-    assert outcome.passed and "exploreCandidate" not in detail and site.requested("/book/e") == 0
 
 
 def test_stability_rounds_run_the_chain_without_a_seed_every_time(monkeypatch) -> None:
@@ -296,7 +286,7 @@ def test_stability_rounds_run_the_chain_without_a_seed_every_time(monkeypatch) -
 
 def test_explore_chain_network_error_replaces_the_reason_like_the_search_chain(monkeypatch) -> None:
     """A transport error of the discovery book's request is a `network error: …` (site failure) - not the discovery TOC
-    group; the failure group falls back to the derivation (`网站失效`)."""
+    group."""
     site = _install(monkeypatch)
     real = site.__call__
 
@@ -308,9 +298,8 @@ def test_explore_chain_network_error_replaces_the_reason_like_the_search_chain(m
 
     monkeypatch.setattr(vsp, "fetch_text", broken)
     outcome, _record, detail = _validate(_source())
-    assert not outcome.passed
-    assert detail["failureReason"].startswith("network error:")
-    assert "failureGroup" not in detail
+    assert outcome.passed and detail["failureReason"].startswith("network error:")
+    assert detail["discoveryFailure"]["cause"] == "网站失效" and detail["failureGroup"] == "发现失效"
     assert detail["networkError"]["stage"] == "explore detail"
     assert detail["exploreCandidate"]["failureReason"] == detail["failureReason"]
 
@@ -361,15 +350,13 @@ def test_explore_js_url_script_error_is_a_js_failure_of_the_explore_stage(monkey
     assert "boom" in detail["error"]
 
 
-def test_explore_js_url_script_error_after_a_passing_search_is_js_failure_in_quick_scan_and_full(monkeypatch) -> None:
-    """Search passed, the discovery entry's script throws: the App adds `js失效` (not `发现失效`)."""
+def test_explore_js_url_script_error_after_a_passing_search_is_readable(monkeypatch) -> None:
+    """Search passed, the discovery entry's script throws: only the discovery is broken, its cause stays `js失效`."""
     _install(monkeypatch)
     src = _source(exploreUrl="热门::@js:'@js:throw new Error(\"boom\")'")
-    passed, seed, quick_detail = vsp.quick_scan_single_source(src)
-    assert not passed and seed is None
-    assert quick_detail["failureReason"] == "js error" and quick_detail["failureGroup"] == "js失效"
     outcome, _record, detail = _validate(src)
-    assert not outcome.passed and detail["failureReason"] == "js error" and detail["failureGroup"] == "js失效"
+    assert outcome.passed and detail["failureReason"] == "js error"
+    assert detail["failureGroup"] == "发现失效" and detail["discoveryFailure"]["cause"] == "js失效"
 
 
 def test_explore_js_variant_with_a_js_tag_block_is_evaluated_locally(monkeypatch) -> None:

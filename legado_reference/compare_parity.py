@@ -631,7 +631,7 @@ def render_markdown(parity: dict[str, Any], max_rows: int = DEFAULT_MAX_ROWS) ->
     lines.append("")
     revision = md_cell(legado_meta.get("legadoRevision") or "unknown", 40)
     app_version = md_cell(inputs["readori"].get("appVersion") or "unknown", 20)
-    lines.append(f"Legado revision `{revision}`, Readori App profile `{app_version}`.")
+    lines.append(f"Legado revision `{revision}`, Readori App rules `{app_version}`.")
     lines.append("")
 
     classes = counts.get("readoriFailureClassesOfLegadoPass") or {}

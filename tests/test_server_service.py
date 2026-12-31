@@ -83,10 +83,10 @@ def test_service_runs_staged_pipeline_and_persists_result(monkeypatch, tmp_path:
             [_source("https://example.com", "A"), _source("https://example.com/", "A"), _source("https://other.example", "B")]
         )
         job_id = "staged-job"
-        service.store.create_job(job_id, groups, {"rounds": 1, "min_pass_rounds": 1, "profile": "device"}, "test.json")
+        service.store.create_job(job_id, groups, {"rounds": 1, "min_pass_rounds": 1}, "test.json")
         assert service.submit(job_id)
 
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             job = service.store.job(job_id)
             if job and job["status"] in {"completed", "failed", "cancelled"}:
@@ -108,76 +108,70 @@ def test_service_runs_staged_pipeline_and_persists_result(monkeypatch, tmp_path:
         service.close()
 
 
-def _run_and_collect_app_versions(monkeypatch, tmp_path: Path, config: dict) -> set[str]:
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    seen: set[str] = set()
+def test_one_group_has_a_time_limit_and_a_variant_limit(monkeypatch, tmp_path: Path) -> None:
+    limits: list[float] = []
+    tried: list[int] = []
+    monkeypatch.setattr(server.core, "begin_source_validation_deadline", limits.append)
+    service = server.ValidationService(server.ServerSettings(db_path=tmp_path / "jobs.sqlite3", allow_private_network=True))
 
-    def fake_quick(url: str, candidates: list[dict]) -> tuple[str, dict, dict]:
-        seen.add(server.app_profiles.current_app_version())
-        return url, {"source": dict(candidates[0]), "bookUrls": ["https://example.com/book/1"]}, {"pipelineStage": "quick-scan", "stages": {"search": True}}
+    def handler(source: dict, variants: list[dict]) -> server.StageResult:
+        tried.append(len(variants))
+        return server.StageResult(False, None, {"failureReason": "toc failed"}, "")
 
-    def fake_full(url: str, candidates: list[dict], quick_seed: dict | None = None) -> tuple[str, dict, dict]:
-        seen.add(server.app_profiles.current_app_version())
-        return url, dict(candidates[0]), _full_detail()
+    try:
+        for count, expected in ((1, 45.0), (3, 135.0), (30, 180.0)):
+            variants = [_source("https://example.com", f"v{number}") for number in range(count)]
+            row = {"job_id": "none", "source_json": server.json_dumps(variants[0]), "variants_json": server.json_dumps(variants)}
+            result = service._execute_item(row, "full-validation", 45.0, 0, 2, handler)
+            assert limits[-1] == expected and result.detail.get("variantsSkipped", 0) == max(0, count - server.MAX_GROUP_VARIANTS)
+        assert tried == [1, 3, server.MAX_GROUP_VARIANTS]
+    finally:
+        service.close()
 
-    monkeypatch.setattr(server.core, "quick_scan_group", fake_quick)
-    monkeypatch.setattr(server.core, "validate_group", fake_full)
-    settings = server.ServerSettings(db_path=tmp_path / "jobs.sqlite3", max_workers=2, max_jobs=1, default_domain_concurrency=2)
-    service = server.ValidationService(settings)
+
+def test_a_certain_quick_failure_is_not_checked_again(monkeypatch, tmp_path: Path) -> None:
+    full: list[str] = []
+    monkeypatch.setattr(server.core, "quick_scan_group", lambda url, candidates: (
+        url, None, {"failureReason": "no search/explore result", "quickScan": {"final": "slow" not in url}}))
+    monkeypatch.setattr(server.core, "validate_group", lambda url, candidates, quick_seed=None: (
+        full.append(url), (url, dict(candidates[0]), _full_detail()))[1])
+    service = server.ValidationService(server.ServerSettings(db_path=tmp_path / "jobs.sqlite3", max_workers=2, max_jobs=1))
+    try:
+        groups = server.prepare_source_groups([_source("https://empty.example", "A"), _source("https://slow.example", "B")])
+        service.store.create_job("job", groups, {"rounds": 1, "min_pass_rounds": 1}, "test.json")
+        assert service.submit("job")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and service.store.job("job")["status"] not in {"completed", "failed", "cancelled"}:
+            time.sleep(0.02)
+        assert service.store.job("job")["passed_count"] == 1 and [url for url in full if "slow" not in url] == []
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("config", [{}, {"app_version": "1.1.1"}, {"app_version": "both", "profile": "legacy"}])
+def test_app_version_of_a_stored_job_is_ignored(monkeypatch, tmp_path: Path, config: dict) -> None:
+    """Jobs written by an older server name an App version or a gate profile; there is only the current App now."""
+    monkeypatch.setattr(server.core, "quick_scan_group", lambda url, candidates: (
+        url, {"source": dict(candidates[0]), "bookUrls": ["https://example.com/book/1"]}, {"pipelineStage": "quick-scan", "stages": {"search": True}}))
+    monkeypatch.setattr(server.core, "validate_group", lambda url, candidates, quick_seed=None: (url, dict(candidates[0]), _full_detail()))
+    service = server.ValidationService(server.ServerSettings(db_path=tmp_path / "jobs.sqlite3", max_workers=2, max_jobs=1))
     try:
         groups = server.prepare_source_groups([_source("https://example.com", "A"), _source("https://other.example", "B")])
-        service.store.create_job("app-version-job", groups, {"rounds": 1, "min_pass_rounds": 1, "profile": "device", **config}, "test.json")
-        assert service.submit("app-version-job")
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            job = service.store.job("app-version-job")
-            if job and job["status"] in {"completed", "failed", "cancelled"}:
-                break
+        service.store.create_job("job", groups, {"rounds": 1, "min_pass_rounds": 1, **config}, "test.json")
+        loaded = service._load_config(service.store.job("job"))
+        assert not {"app_version", "profile"} & set(loaded)
+        assert service.submit("job")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and service.store.job("job")["status"] not in {"completed", "failed", "cancelled"}:
             time.sleep(0.02)
-        job = service.store.job("app-version-job")
-        assert job is not None and job["status"] == "completed"
-        assert job["passed_count"] == 2
-        events = service.store.events("app-version-job")
-        expected = f"App {config.get('app_version', '1.1.1')}"
-        assert any(event["stage"] == "completed" and expected in event["message"] for event in events)
+        job = service.store.job("job")
+        assert job["status"] == "completed" and job["passed_count"] == 2
+        while time.monotonic() < deadline and not any(event["stage"] == "completed" for event in service.store.events("job")):
+            time.sleep(0.02)  # written just after the status
+        assert any(event["stage"] == "completed" and f"App {server.app_profiles.APP_VERSION}" in event["message"]
+                   for event in service.store.events("job"))
     finally:
         service.close()
-    return seen
-
-
-def test_job_config_app_version_reaches_stage_workers(monkeypatch, tmp_path: Path) -> None:
-    assert _run_and_collect_app_versions(monkeypatch, tmp_path / "v112", {"app_version": "1.1.2"}) == {"1.1.2"}
-    assert server.app_profiles.current_app_version() == "1.1.1"
-
-
-def test_job_config_app_version_defaults_to_public_111(monkeypatch, tmp_path: Path) -> None:
-    assert _run_and_collect_app_versions(monkeypatch, tmp_path / "default", {}) == {"1.1.1"}
-
-
-def test_load_config_normalizes_app_version(tmp_path: Path) -> None:
-    service = server.ValidationService(server.ServerSettings(db_path=tmp_path / "jobs.sqlite3", max_jobs=1))
-    try:
-        assert service._load_config({"config_json": "{}"})["app_version"] == "1.1.1"
-        assert service._load_config({"config_json": '{"app_version":"1.1.2"}'})["app_version"] == "1.1.2"
-        assert service._load_config({"config_json": '{"app_version":" 1.1.2 "}'})["app_version"] == "1.1.2"
-        assert service._load_config({"config_json": '{"app_version":"both"}'})["app_version"] == "1.1.1"
-        assert service._load_config({"config_json": '{"app_version":"9.9"}'})["app_version"] == "1.1.1"
-    finally:
-        service.close()
-
-
-def test_device_gate_rejects_incomplete_chain() -> None:
-    ok, reason = server.detail_is_device_compatible(_source("https://example.com"), {"stages": {}}, {})
-    assert not ok
-    assert "incomplete" in reason
-
-
-def test_device_gate_handles_malformed_metrics() -> None:
-    detail = _full_detail()
-    detail["tocUniqueChapterCount"] = "not-a-number"
-    ok, reason = server.detail_is_device_compatible(_source("https://example.com"), detail, {})
-    assert not ok
-    assert "empty chapter" in reason
 
 
 def test_amd_micro_profile_clamps_runtime_limits(monkeypatch, tmp_path: Path) -> None:

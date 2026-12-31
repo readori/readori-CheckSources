@@ -20,11 +20,10 @@ def test_gui_passes_quick_timeout_and_reports_stage() -> None:
     assert "STAGE_RE" in text
 
 
-def test_gui_passes_app_version() -> None:
+def test_gui_states_the_app_rules_and_offers_no_version_choice() -> None:
     text = (ROOT / "source_validator_gui.py").read_text(encoding="utf-8")
-    assert "app_version_var" in text
-    assert "--app-version" in text
-    assert "PROFILE_RE" in text
+    assert "APP_RULES_TEXT" in text
+    assert "app_version" not in text and "--app-version" not in text
 
 
 def test_gui_keeps_file_and_directory_inputs_separate() -> None:

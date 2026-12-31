@@ -21,7 +21,21 @@ except ModuleNotFoundError as exc:  # pragma: no cover - depends on local instal
     )
     raise SystemExit(2)
 
-WORKBENCH_COMMANDS = ("debug", "test-rule", "fix", "validate-one", "export", "rpc")
+
+
+def _has_module(name: str) -> bool:
+    """Whether an optional module is shipped (looked up, not imported)."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+# "make" (规则生成) is an optional add-on: validator/source_maker.py + validator/source_maker_cli.py
+WORKBENCH_COMMANDS = ("debug", "test-rule", "fix", "validate-one", "export", "rpc") + (
+    ("make",) if _has_module("validator.source_maker") and _has_module("validator.source_maker_cli") else ())
 
 
 def dispatch(argv: list[str]) -> int:

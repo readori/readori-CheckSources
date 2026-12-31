@@ -1,14 +1,14 @@
 # Readori Server Source Validator
 
-这是 Windows GUI/CLI 验证器的服务器版控制台。网页只负责上传书源、创建任务、查看阶段进度和下载结果；网络请求、Legado 规则执行和 JavaScript 解析全部在服务器 worker 中完成，避免浏览器 CORS、Cookie、请求头和 WebView 限制。`core.py` 暴露身份去重和设备门槛，`worker.py` 暴露持久化队列，`api.py` 暴露 FastAPI 工厂；三者共享 `source_validator_server.py` 的稳定实现，便于后续拆分为独立进程而不改变验证语义。
+这是 Windows GUI/CLI 验证器的服务器版控制台。网页只负责上传书源、创建任务、查看阶段进度和下载结果；网络请求、Legado 规则执行和 JavaScript 解析全部在服务器 worker 中完成，避免浏览器 CORS、Cookie、请求头和 WebView 限制。`core.py` 暴露身份去重，`worker.py` 暴露持久化队列，`api.py` 暴露 FastAPI 工厂；三者共享 `source_validator_server.py` 的稳定实现，便于后续拆分为独立进程而不改变验证语义。
 
 ## 安装与启动
 
 ```powershell
-cd D:\Readzen\readori-shuyuan
+cd C:\path\to\readori-CheckSources
 .\.venv\Scripts\python.exe -m pip install -r .\server\requirements.txt
 $env:READORI_VALIDATOR_API_KEY = "change-this-key"
-$env:READORI_VALIDATOR_DB = "D:\Readzen\readori-shuyuan\server\data\validator.sqlite3"
+$env:READORI_VALIDATOR_DB = "C:\path\to\readori-CheckSources\server\data\validator.sqlite3"
 .\.venv\Scripts\python.exe -m server.source_validator_server --host 0.0.0.0 --port 8787
 ```
 
@@ -53,30 +53,29 @@ sudo --preserve-env=READORI_VALIDATOR_API_KEY,READORI_VALIDATOR_HOST,READORI_VAL
 2. 轮询 `GET /v1/jobs/{id}` 查看 `queued → quick-scan → full-validation → stability-N → completed` 和 `progress`。
 3. `GET /v1/jobs/{id}/sources` 查看去重后的逐源状态，`GET /v1/jobs/{id}/events` 查看实时日志。
 4. `POST /v1/jobs/{id}/cancel` 可取消；`POST /v1/jobs/{id}/resume` 从 SQLite 已完成阶段继续，不重复验证已确认的源。
-5. `GET /v1/jobs/{id}/result` 只返回完整链路和设备兼容性检查均通过的 Readori 书源 JSON。
+5. `GET /v1/jobs/{id}/result` 只返回完整链路通过的 Readori 书源 JSON。
 
-## App 版本
+## 判定标准
 
-任务配置项 `app_version` 决定按哪个 Readori App 版本判定书源：`1.1.1`（当前公开版，**默认**）或 `1.1.2`（下一版）。例如 `POST /v1/jobs` 的 `config` 里带 `{"app_version": "1.1.2"}`；Cloudflare 控制台的“App 版本”下拉框传的就是它。注意 `profile` 仍然表示 `device|legacy`，与 App 版本无关。
+与命令行、图形界面相同：只有一套规则，最新版 App（见上级目录 README 的“与 App 一致的判定”）。旧任务或旧脚本里的 `app_version`、`profile` 会被忽略，不报错。
 
-- 服务器不支持 `both`。想对比两版，用同一份书源提交两个任务（`1.1.1` 和 `1.1.2`），再比较两份结果。
-- 版本只存在已有的 `jobs.config_json` 里，不改 SQLite 表结构。任务创建前存下的旧任务没有这个键，恢复时按默认版本（1.1.1）处理；不认识的值同样回退到默认版本。
-- 每个任务在自己的上下文里运行，各阶段线程池会把当前版本带进工作线程，所以并发的 1.1.1 / 1.1.2 任务互不串档案。
-- 快速扫描失败的源，`quick_json` 里会带 `appVersion` 和 `appVerdict`（`pass` / `invalid` / `needsInteraction` / `timeout`）；完整验证失败时同样写进 `quick_json`（带 `appVerdictStage: "full-validation"`）。`needsInteraction` 表示被拦下的是登录 / 验证交互，不算失效。
-- `/result` 导出的 `customTag` 为 `✅ 完整验证通过（书籍+详情+目录+正文）`；1.1.2 任务里档案敏感的源，`bookSourceGroup` 的 `MMDD` 后会追加 `需1.1.2`。
-- 完成事件文字带上所用版本，例如 `validation completed: 3/5 device-ready sources (App 1.1.1)`。
+- 搜索到正文都正常、只有发现出错的源，`appVerdict` 为 `readable`，`discoveryFailure` 写明原因；它算可用，也在 `/result` 里（`customTag` 为 `⚠️ 可以阅读，发现失效`，`readableCount` 是个数），不想要就用 `/result?include_readable=false`。
+- 没通过的源，`quick_json` 里带 `appVerdict`（`invalid` / `needsInteraction` / `needsAppCheck` / `timeout`），来自完整验证的另带 `appVerdictStage: "full-validation"`。`needsInteraction` 和 `needsAppCheck` 不算失效，也不会进 `/result`。
+- 服务器每个书源只做一遍完整验证，时限不少于 45 秒（App 超时复查的时限），所以不会比 App 严；请求间隔长的书源另加时间。
+- `/result` 导出的 `customTag` 为 `✅ 完整验证通过（书籍+详情+目录+正文）`。
+- 完成事件文字例如 `validation completed: 3/5 usable sources (App 1.1.7)`。
 
 ## 验证策略
 
 - 导入先按规范化 `bookSourceUrl`、默认端口、尾斜杠、查询参数和 URL options 去重；保留所有规则变体，同组按完整度评分依次尝试。
-- 快速扫描仅验证连通性和搜索/发现入口，默认每源 8 秒；完整阶段验证详情、目录和正文，默认每源 30 秒；默认再做 1 次稳定性复测（总 2 轮）。
+- 快速扫描只看搜索入口（没有搜索的看发现），默认每源 8 秒，确定失败的到此为止，没扫完的照样做完整验证；完整阶段验证搜索、详情、目录、正文，最后是发现，每源 45 秒；默认只做这 1 轮，`rounds` 填 2 以上才做稳定性复测。
+- 同一网站的规则变体最多试 4 个（评分高的先试，多出的个数记在 `variantsSkipped`），一组总共最多 180 秒。
 - 每个阶段使用独立线程池；同一域名默认最多 2 个并发请求；瞬时连接/超时/5xx 会指数退避重试，规则缺失、登录验证码、WebView/付费内容不会伪造为通过。
-- 设备兼容性门槛要求搜索、详情、目录、正文四段均成功，目录至少有章节、正文预览至少 20 个字符，且不能依赖交互式浏览器或延迟 WebView 内容。
 - SQLite 使用 WAL；进程重启后仍可从 `job_sources` 的 quick/full/stability 检查点恢复。Cookie、Token、API key 不写入事件日志；完整结果仅通过鉴权接口返回给受信客户端。
 
 ## 配置建议
 
-1000+ 书源建议 `workers=8–16`、`domain_concurrency=2`、`quick_timeout=8`、`source_timeout=30`、`rounds=2`。服务器验证通过后仍应在 iOS 真机抽样搜索 → 详情 → 目录 → 正文复测；必须登录、验证码或付费的书源会标为不可自动认证，而不是进入 App 默认可用列表。
+1000+ 书源建议 `workers=8–16`、`domain_concurrency=2`、`quick_timeout=8`；想排除偶发通过时再加 `rounds=2`。服务器验证通过后仍应在 iOS 真机抽样搜索 → 详情 → 目录 → 正文复测；必须登录、验证码或付费的书源会标为不可自动认证，而不是进入 App 默认可用列表。
 
 ## 安全（R145a）
 
@@ -90,7 +89,6 @@ sudo --preserve-env=READORI_VALIDATOR_API_KEY,READORI_VALIDATOR_HOST,READORI_VAL
 | 取消排队任务 | 取消 `queued` 任务立即变为 `cancelled`，worker 取到它时直接跳过；之前 worker 启动时会清掉取消标志，取消请求会丢失。取消后仍可用 `/resume` 重新排队。运行中的任务仍用轮询取消标志。 |
 | 每域名并发 | 信号量按域名保存容量，只在请求的上限改变时重建；之前用“剩余许可数大于上限”判断，繁忙时降低上限不生效。 |
 | 日志脱敏 | 事件 / 明细里含 `cookie`、`token`、`password`、`secret`、`api key`、`authorization`、`auth`、`credential`、`session` 的键会被替换为 `[redacted]`；`author` / `authors` / `authority` 不再被误伤。 |
-| 设备门槛 | `detail_is_device_compatible`（搜索 / 详情 / 目录 / 正文四段、章节数、正文预览长度、交互验证、WebView 延迟内容、搜索页落地检查）只在服务器 `device` profile 下生效；命令行与 GUI 没有，三条路径结果可能不同。 |
 | 书源 JS | Node 以权限模型（`--permission`）运行：禁止文件读写（只读运行器临时目录）、子进程、worker、原生模块；环境变量最小化，拿不到服务器令牌；运行前删除 `fetch` / `process` / `require` 等宿主入口。`vm` 与宿主仍同进程，服务器仍应用低权限用户、`ProtectSystem=strict`、限制出口网络运行。 |
 
 ## 调试 API（R146 书源工作台）
@@ -121,7 +119,7 @@ sudo --preserve-env=READORI_VALIDATOR_API_KEY,READORI_VALIDATOR_HOST,READORI_VAL
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `POST /v1/debug/sessions` | `{source, key="", mode:"debug"\|"validate"\|"compare", original?, appVersion:"1.1.1", step:false, timeoutSeconds:60}` → `201 {sessionId, mode, status:"running", expiresAt}`；400 非法参数；413 过大；429 名额已满。`mode=compare` 必须带 `original`。`key` 与 App 调试输入一致：空 = 完整校验，`关键词` / `详情页链接` / `标题::发现链接` / `++目录链接` / `--正文链接`。 |
+| `POST /v1/debug/sessions` | `{source, key="", mode:"debug"\|"validate"\|"compare", original?, step:false, timeoutSeconds:60}` → `201 {sessionId, mode, status:"running", expiresAt}`；400 非法参数；413 过大；429 名额已满。`mode=compare` 必须带 `original`。`key` 与 App 调试输入一致：空 = 完整校验，`关键词` / `详情页链接` / `标题::发现链接` / `++目录链接` / `--正文链接`。 |
 | `GET /v1/debug/sessions/{id}` | 会话状态摘要。 |
 | `GET /v1/debug/sessions/{id}/stream?after=0` | SSE：`id: {seq}` + `event: trace\|pause\|done`；`data` 是事件 JSON（只需显示 `text`）。先发 `: connected`，空闲时每 15 秒 `: ping`；支持 `Last-Event-ID`；`done` 帧 `{status, ok, verdict, result}` 后关闭。头：`Cache-Control: no-store`、`X-Accel-Buffering: no`。 |
 | `GET /v1/debug/sessions/{id}/events?after=0&limit=500` | 轮询回退：`{items, done, status, nextAfter}`，结束时多一个 `final`。`status`：`running` / `paused` / `pass` / `fail` / `needsInteraction` / `timeout` / `cancelled` / `error`。 |
@@ -133,7 +131,7 @@ sudo --preserve-env=READORI_VALIDATOR_API_KEY,READORI_VALIDATOR_HOST,READORI_VAL
 | `POST /v1/debug/test-rule` | `{sessionId?, rawId?, body?, baseUrl?, source, field, rule?, itemIndex?, appVersion}` → 离线重放结果（10 秒上限，超时 504）。优先级：`body` > `rawId` > 该字段所属阶段最近一次成功响应。 |
 | `POST /v1/debug/preview` | `{sessionId, suggestionId, source, online:false, appVersion}`；`online:true` 且建议需要联网预览时占用一个会话名额（满了 429）。 |
 | `POST /v1/debug/diff` | `{original, working}` → `{changes, unified}`。 |
-| `POST /v1/debug/export` | `{entries:[{original, working, changes, codes, before?, after?}], onlyChanged?, onlyPassed?, keepSourceUrl?, appVersion}` → `{sources, fixReport, count}`；导出的书源带 `// Fixed:` 注释和 `lastUpdateTime`，去掉 `__readoriValidation`，不写验证标签。 |
+| `POST /v1/debug/export` | `{entries:[{original, working, changes, codes, before?, after?}], onlyChanged?, onlyPassed?, includeReadable?, keepSourceUrl?, appVersion}` → `{sources, fixReport, count}`；导出的书源带 `// Fixed:` 注释和 `lastUpdateTime`，去掉 `__readoriValidation`，不写验证标签。 |
 
 ### 升级
 

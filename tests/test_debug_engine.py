@@ -14,10 +14,9 @@ import pytest
 
 import debug_fixture_site as fixture_site
 from validator import debug_engine as de
-from validator import debug_trace
+from validator import app_profiles, debug_trace
 from validator import validate_source_packages as vsp
 
-APP = "1.1.1"
 
 
 @pytest.fixture(scope="module")
@@ -34,7 +33,7 @@ def site():
 
 def _debug(site: SimpleNamespace, name: str, key: str, **kwargs):
     return de.debug_source(copy.deepcopy(site.sources[name]), key.replace("BASE", site.base), None,
-                           app_version=kwargs.pop("app_version", APP), **kwargs)
+                           **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -252,10 +251,8 @@ def test_cloudflare_search_is_not_a_plain_failure(site: SimpleNamespace) -> None
     assert fetch["status"] == 503 and "Just a moment" in result.session.raw.get(fetch["raw_id"]).body
 
 
-def test_disabled_source_warns_but_still_debugs(site: SimpleNamespace) -> None:
-    result = _debug(site, "disabled", "我的")
-    assert result.status == "pass"
-    assert any((e.get("data") or {}).get("code") == "disabled" for e in result.session.events)
+def test_disabled_source_is_checked_like_any_other(site: SimpleNamespace) -> None:
+    assert _debug(site, "disabled", "我的").status == "pass"  # the App checks a source whatever its switch says
 
 
 def test_hard_timeout_is_reported_as_timeout(site: SimpleNamespace) -> None:
@@ -268,14 +265,14 @@ def test_hard_timeout_is_reported_as_timeout(site: SimpleNamespace) -> None:
 
 def test_on_event_gets_every_event_and_cancel_ends_the_run(site: SimpleNamespace) -> None:
     seen: list[dict] = []
-    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", seen.append, app_version=APP)
+    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", seen.append)
     assert result.status == "pass" and len(seen) == len(result.session.events) and seen == result.session.events
 
     def stop_at_list(event: dict) -> None:
         if event["kind"] == "list":
             raise debug_trace.DebugCancelled()
 
-    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", stop_at_list, app_version=APP)
+    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", stop_at_list)
     assert result.status == "cancelled" and not result.ok and result.message == "■ 已停止"
     assert result.session.events[-1]["kind"] == "verdict"
     assert not any(e["stage"] == "info" for e in result.session.events)
@@ -285,7 +282,7 @@ def test_listener_exceptions_do_not_stop_the_run(site: SimpleNamespace) -> None:
     def broken(event: dict) -> None:
         raise RuntimeError("ui bug")
 
-    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", broken, app_version=APP)
+    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", broken)
     assert result.status == "pass"
 
 
@@ -299,11 +296,11 @@ def test_controller_cancel_before_start_ends_cancelled(site: SimpleNamespace) ->
 def test_step_mode_pauses_for_book_and_chapter_choice(site: SimpleNamespace) -> None:
     controller = de.DebugController()
     holder: dict[str, de.DebugResult] = {}
-    session = de.DebugSession(controller=controller, app_version=APP)
+    session = de.DebugSession(controller=controller)
 
     def run() -> None:
         holder["result"] = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", None, step=True,
-                                           controller=controller, session=session, app_version=APP)
+                                           controller=controller, session=session)
 
     thread = threading.Thread(target=run)
     thread.start()
@@ -333,10 +330,10 @@ def test_step_mode_pauses_for_book_and_chapter_choice(site: SimpleNamespace) -> 
 
 def test_cancel_while_paused_stops_the_run(site: SimpleNamespace) -> None:
     controller = de.DebugController()
-    session = de.DebugSession(controller=controller, app_version=APP)
+    session = de.DebugSession(controller=controller)
     holder: dict[str, de.DebugResult] = {}
     thread = threading.Thread(target=lambda: holder.update(result=de.debug_source(
-        copy.deepcopy(site.sources["good"]), "我的", None, step=True, controller=controller, session=session, app_version=APP)))
+        copy.deepcopy(site.sources["good"]), "我的", None, step=True, controller=controller, session=session)))
     thread.start()
     deadline = time.time() + 15
     while not controller.waiting and time.time() < deadline:
@@ -347,8 +344,8 @@ def test_cancel_while_paused_stops_the_run(site: SimpleNamespace) -> None:
 
 
 def test_events_are_capped_but_requests_and_verdict_survive(site: SimpleNamespace) -> None:
-    session = de.DebugSession(max_events=12, app_version=APP)
-    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", None, session=session, app_version=APP)
+    session = de.DebugSession(max_events=12)
+    result = de.debug_source(copy.deepcopy(site.sources["good"]), "我的", None, session=session)
     assert result.status == "pass" and session.dropped > 0
     assert any((e.get("data") or {}).get("code") == "events_truncated" for e in session.events)
     assert len([e for e in session.events if e["kind"] == "fetch"]) == 5
@@ -357,7 +354,7 @@ def test_events_are_capped_but_requests_and_verdict_survive(site: SimpleNamespac
 
 def test_item_log_lists_only_the_first_ten_items_per_stage(site: SimpleNamespace) -> None:
     src = copy.deepcopy(site.sources["good"])
-    result = de.debug_source(src, "++BASE/book/1/toc".replace("BASE", site.base), None, app_version=APP, chain=False)
+    result = de.debug_source(src, "++BASE/book/1/toc".replace("BASE", site.base), None, chain=False)
     items = [e for e in result.session.events if e["kind"] == "item" and e["stage"] == "toc"]
     assert len(items) == 5 and all(e["text"] for e in items)
 
@@ -365,17 +362,9 @@ def test_item_log_lists_only_the_first_ten_items_per_stage(site: SimpleNamespace
 def test_debug_does_not_touch_the_callers_source(site: SimpleNamespace) -> None:
     src = copy.deepcopy(site.sources["good"])
     snapshot = copy.deepcopy(src)
-    de.debug_source(src, "我的", None, app_version=APP)
-    de.validate_one(src, app_version=APP)
+    de.debug_source(src, "我的", None)
+    de.validate_one(src)
     assert src == snapshot
-
-
-def test_two_app_versions_both_work(site: SimpleNamespace) -> None:
-    for version in ("1.1.1", "1.1.2"):
-        result = _debug(site, "good", "我的", app_version=version)
-        assert result.status == "pass", version
-        assert result.session.app_version == version
-        assert version in result.session.events[0]["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -385,23 +374,20 @@ def test_two_app_versions_both_work(site: SimpleNamespace) -> None:
 def test_validate_one_matches_the_batch_pipeline(site: SimpleNamespace) -> None:
     for name in ("good", "toc_broken", "search_broken", "content_broken"):
         src = copy.deepcopy(site.sources[name])
-        one = de.validate_one(src, app_version=APP)
-        from validator import app_profiles
-
-        with app_profiles.app_profile_scope(APP):
-            outcome, _record, detail = vsp.validate_single_source(copy.deepcopy(site.sources[name]))
+        one = de.validate_one(src)
+        outcome, _record, detail = vsp.validate_single_source(copy.deepcopy(site.sources[name]))
         assert one["passed"] == outcome.passed, name
         assert one["failureReason"] == ("" if outcome.passed else detail["failureReason"]), name
         assert one["stages"] == detail["stages"], name
 
 
 def test_validate_one_result_shape_and_trace(site: SimpleNamespace) -> None:
-    result = de.validate_one(copy.deepcopy(site.sources["good"]), app_version=APP)
+    result = de.validate_one(copy.deepcopy(site.sources["good"]))
     assert result["verdict"] == "pass" and result["passed"] and result["failureReason"] == ""
-    assert result["stabilityPassCount"] == 1 and result["appVersion"] == APP and result["record"]
+    assert result["stabilityPassCount"] == 1 and result["record"] and "appVersion" not in result
     assert result["verdictZh"] and "__readoriValidation" not in result["record"]
-    session = de.DebugSession(app_version=APP)
-    traced = de.validate_one(copy.deepcopy(site.sources["toc_broken"]), app_version=APP, trace=session)
+    session = de.DebugSession()
+    traced = de.validate_one(copy.deepcopy(site.sources["toc_broken"]), trace=session)
     assert not traced["passed"] and traced["verdict"] != "pass" and traced["failureReason"] == "toc failed"
     assert session.events[0]["kind"] == "info" and session.events[-1]["kind"] == "verdict"
     assert session.events[-1]["state"] == -1 and session.events[-1]["data"]["failureReason"] == "toc failed"
@@ -409,34 +395,32 @@ def test_validate_one_result_shape_and_trace(site: SimpleNamespace) -> None:
 
 def test_validate_one_stability_rounds_run_fresh_searches(site: SimpleNamespace) -> None:
     fixture_site.REQUEST_LOG.clear()
-    result = de.validate_one(copy.deepcopy(site.sources["good"]), app_version=APP, rounds=2)
+    result = de.validate_one(copy.deepcopy(site.sources["good"]), rounds=2)
     assert result["passed"] and result["stabilityPassCount"] == 2
     searches = [entry for entry in fixture_site.REQUEST_LOG if entry["path"].startswith("/search")]
     # quick scan searches once, the seeded full validation reuses its seed, the stability round searches afresh
     assert len(searches) == 2
     fixture_site.REQUEST_LOG.clear()
-    assert de.validate_one(copy.deepcopy(site.sources["good"]), app_version=APP, rounds=1)["stabilityPassCount"] == 1
+    assert de.validate_one(copy.deepcopy(site.sources["good"]), rounds=1)["stabilityPassCount"] == 1
     assert len([e for e in fixture_site.REQUEST_LOG if e["path"].startswith("/search")]) == 1
 
 
-def test_validate_one_quick_scan_deadline(site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fixture_site, "SLOW_SECONDS", 2.0)
-    started = time.monotonic()
-    result = de.validate_one(copy.deepcopy(site.sources["slow"]), app_version=APP, quick_timeout=1)
-    assert not result["passed"] and result["failureReason"] and not result["stages"].get("search")
-    assert time.monotonic() - started < 8
+def test_validate_one_quick_scan_timeout_never_decides(site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fixture_site, "SLOW_SECONDS", 1.3)
+    result = de.validate_one(copy.deepcopy(site.sources["slow"]), quick_timeout=1)
+    assert result["passed"] and all(result["stages"][name] for name in ("search", "detail", "toc", "content"))
 
 
 def test_compare_sources_reports_improvements_and_regressions(site: SimpleNamespace) -> None:
     broken, good = site.sources["toc_broken"], site.sources["good"]
-    fixed = de.compare_sources(broken, good, app_version=APP)
+    fixed = de.compare_sources(broken, good)
     assert fixed["changed"] and fixed["before"]["passed"] is False and fixed["after"]["passed"] is True
     changes = {row["stage"]: row["change"] for row in fixed["rows"]}
     assert changes["toc"] == "improved" and changes["verdict"] == "improved" and changes["search"] == "same"
     assert [row["label"] for row in fixed["rows"]] == ["快速扫描", "搜索", "详情", "目录", "正文", "结论"]
-    worse = de.compare_sources(good, broken, app_version=APP)
+    worse = de.compare_sources(good, broken)
     assert {row["stage"]: row["change"] for row in worse["rows"]}["toc"] == "regressed"
-    same = de.compare_sources(good, good, app_version=APP)
+    same = de.compare_sources(good, good)
     assert not same["changed"] and all(row["change"] == "same" for row in same["rows"])
 
 
@@ -450,7 +434,7 @@ def test_failure_group_zh_has_text_for_known_and_unknown_reasons() -> None:
     assert de.VERDICT_ZH["pass"]
 
 
-def test_render_header_names_source_version_and_key() -> None:
+def test_render_header_names_source_app_and_key() -> None:
     key = de.parse_debug_key("我的", "https://a.com")
-    text = de.render_header({"bookSourceName": "测试源", "bookSourceUrl": "https://a.com"}, "1.1.2", key)
-    assert "测试源" in text and "1.1.2" in text and "我的" in text
+    text = de.render_header({"bookSourceName": "测试源", "bookSourceUrl": "https://a.com"}, key)
+    assert "测试源" in text and app_profiles.APP_RULES_TEXT in text and "我的" in text

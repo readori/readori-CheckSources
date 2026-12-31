@@ -19,29 +19,37 @@ control tree without opening a window and exits.
 from __future__ import annotations
 
 import json
-import os
 import queue
-import subprocess
 import sys
-import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
+
+from rpc_client import RpcClient as _BaseRpcClient
+from tk_hint import HintButton
+from validator.app_profiles import APP_RULES_TEXT
 
 STOP_GRACE_MS = 3000
 DRAIN_MS = 50
 DRAIN_BATCH = 300
 RAW_VIEW_BYTES = 512 * 1024
 
-APP_VERSION_LABELS = {"1.1.1（当前公开版）": "1.1.1", "1.1.2（下一版）": "1.1.2", "两版（仅校验）": "both"}
+try:  # optional add-on: the 「规则生成」 page (workbench_maker_page.py + validator/source_maker*.py)
+    import workbench_maker_page as maker_page
+except ModuleNotFoundError as _exc:
+    if _exc.name != "workbench_maker_page":
+        raise
+    maker_page = None  # type: ignore[assignment]
+HAS_MAKER = maker_page is not None and maker_page.available()
+
 RPC_FIELD_KEYS = ("name", "verdict", "ms")
 
 # (path, label, kind, hint, testable).  kind: line | text | bool | int.  Hints are the Legado editor texts.
 FIELD_SPEC: dict[str, list[tuple[str, str, str, str, bool]]] = {
     "基本": [
-        ("bookSourceType", "源类型", "int", "必填：0 文本 / 1 音频 / 2 图片 / 3 文件", False),
-        ("bookSourceUrl", "源域名", "line", "通常填写网站主页，例：https://www.qidian.com（必填；它是书源在 App 里的主键）", False),
+        ("bookSourceType", "源类型", "int", "必填：0 文本 / 1 音频 / 2 图片 / 3 文件 / 4 视频", False),
+        ("bookSourceUrl", "源域名", "line", "通常填写网站主页，例：https://www.example.com（必填；它是书源在 App 里的主键）", False),
         ("bookSourceName", "源名称", "line", "会显示在源列表（必填）", False),
         ("bookSourceGroup", "源分组", "line", "描述源的特征信息", False),
         ("bookSourceComment", "源注释", "text", "描述源作者和状态", False),
@@ -192,101 +200,12 @@ def short(text: Any, limit: int = 80) -> str:
 
 
 # ---------------------------------------------------------------------------
-# RPC client (UI thread writes, reader threads only enqueue)
+# RPC client (UI thread writes, reader threads only enqueue): rpc_client.py
 # ---------------------------------------------------------------------------
 
-class RpcClient:
-    def __init__(self, child_command: Callable[[], list[str]]) -> None:
-        self.child_command = child_command
-        self.process: subprocess.Popen[str] | None = None
-        self.messages: queue.Queue[tuple[int, str, Any]] = queue.Queue()
-        self.generation = 0
-        self._next_id = 1
-        self.handlers: dict[int, dict[str, Callable[..., None] | None]] = {}
-
-    @property
-    def alive(self) -> bool:
-        return self.process is not None and self.process.poll() is None
-
-    def start(self) -> None:
-        command = list(self.child_command()) + ["rpc"]
-        creationflags = 0
-        if os.name == "nt":
-            creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        environment = os.environ.copy()
-        environment["PYTHONUNBUFFERED"] = "1"
-        environment["PYTHONIOENCODING"] = "utf-8"
-        self.generation += 1
-        self.handlers = {}
-        process = subprocess.Popen(
-            command,
-            cwd=str(application_dir()),
-            env=environment,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=creationflags,
-        )
-        self.process = process
-        generation = self.generation
-        threading.Thread(target=self._read_stdout, args=(process, generation), daemon=True).start()
-        threading.Thread(target=self._read_stderr, args=(process, generation), daemon=True).start()
-
-    def _read_stdout(self, process: subprocess.Popen[str], generation: int) -> None:
-        if process.stdout is not None:
-            for line in process.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    self.messages.put((generation, "msg", json.loads(line)))
-                except ValueError:
-                    self.messages.put((generation, "stderr", line))
-        self.messages.put((generation, "exit", process.wait()))
-
-    def _read_stderr(self, process: subprocess.Popen[str], generation: int) -> None:
-        if process.stderr is not None:
-            for line in process.stderr:
-                self.messages.put((generation, "stderr", line.rstrip("\r\n")))
-
-    def send(self, method: str, params: dict[str, Any] | None = None, *,
-             on_reply: Callable[[dict[str, Any]], None] | None = None,
-             on_event: Callable[[dict[str, Any]], None] | None = None,
-             on_done: Callable[[dict[str, Any]], None] | None = None) -> int:
-        request_id = self._next_id
-        self._next_id += 1
-        self.handlers[request_id] = {"reply": on_reply, "event": on_event, "done": on_done}
-        line = json.dumps({"id": request_id, "method": method, "params": params or {}}, ensure_ascii=False)
-        try:
-            if not self.alive or self.process is None or self.process.stdin is None:
-                raise OSError("后台进程没有运行")
-            self.process.stdin.write(line + "\n")
-            self.process.stdin.flush()
-        except (OSError, ValueError) as exc:
-            self.messages.put((self.generation, "msg", {"id": request_id, "error": f"后台进程不可用：{exc}"}))
-        return request_id
-
-    def kill(self) -> None:
-        process, self.process = self.process, None
-        self.generation += 1  # drop whatever the old process still queued
-        self.handlers = {}
-        if process is None:
-            return
-        try:
-            process.kill()
-        except OSError:
-            pass
-        for stream in (process.stdin, process.stdout, process.stderr):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
+class RpcClient(_BaseRpcClient):
+    def command(self) -> list[str]:
+        return list(self.child_command()) + ["rpc"]
 
 
 class _ScrollFrame(ttk.Frame):
@@ -312,9 +231,13 @@ class _ScrollFrame(ttk.Frame):
 # The window
 # ---------------------------------------------------------------------------
 
-class WorkbenchWindow(tk.Toplevel):
+class _NoMakerPage:
+    """Base class that stands in when the 「规则生成」 add-on is not shipped."""
+
+
+class WorkbenchWindow(maker_page.MakerPageMixin if HAS_MAKER else _NoMakerPage, tk.Toplevel):  # type: ignore[misc]
     def __init__(self, master: tk.Misc | None = None, *, child_command: Callable[[], list[str]],
-                 input_path: str = "", app_version: str = "1.1.1", timeouts: tuple[int, int] = (8, 30),
+                 input_path: str = "", timeouts: tuple[int, int] = (8, -1),
                  start_rpc: bool = True) -> None:
         super().__init__(master)
         self.title("Readori 书源工作台")
@@ -322,7 +245,7 @@ class WorkbenchWindow(tk.Toplevel):
         self.minsize(1100, 700)
         self.client = RpcClient(child_command)
         self.quick_timeout = max(1, int(timeouts[0] or 8))
-        self.source_timeout = max(1, int(timeouts[1] or 30))
+        self.source_timeout = int(timeouts[1]) if int(timeouts[1]) > 0 else -1  # -1: the App's own limit
         self.rows: dict[str, dict[str, Any]] = {}
         self.row_verdict: dict[str, tuple[str, str]] = {}
         self.states: dict[str, dict[str, Any]] = {}
@@ -339,15 +262,14 @@ class WorkbenchWindow(tk.Toplevel):
         self.status_var = tk.StringVar(value="正在启动后台进程…")
         self.filter_var = tk.StringVar()
         self.key_var = tk.StringVar()
-        version_label = next((label for label, value in APP_VERSION_LABELS.items() if value == app_version),
-                             next(iter(APP_VERSION_LABELS)))
-        self.version_var = tk.StringVar(value=version_label)
         self.keep_url_var = tk.BooleanVar(value=False)
         self.rt_field_var = tk.StringVar()
         self.rt_item_var = tk.IntVar(value=0)
         self.rt_online_var = tk.BooleanVar(value=False)
         self.rt_raw_var = tk.StringVar(value="自动")
         self.diff_mode_var = tk.StringVar(value="table")
+        if HAS_MAKER:
+            self._init_maker_state()
         self._build()
         self.filter_var.trace_add("write", lambda *_a: self._refill_sources())
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -403,9 +325,7 @@ class WorkbenchWindow(tk.Toplevel):
         self.validate_button.pack(side="left", padx=1)
         self.compare_button = ttk.Button(bar, text="修复前后对比", command=self._compare)
         self.compare_button.pack(side="left", padx=1)
-        ttk.Combobox(bar, textvariable=self.version_var, values=list(APP_VERSION_LABELS), state="readonly",
-                     width=16).pack(side="right")
-        ttk.Label(bar, text="App 版本").pack(side="right", padx=(0, 6))
+        ttk.Label(bar, text=APP_RULES_TEXT).pack(side="right")
 
     def _build_sources(self, parent: ttk.Frame) -> None:
         ttk.Entry(parent, textvariable=self.filter_var).pack(fill="x", padx=2, pady=(0, 4))
@@ -424,6 +344,8 @@ class WorkbenchWindow(tk.Toplevel):
         buttons.pack(fill="x", pady=(4, 0))
         ttk.Button(buttons, text="导入…", command=self._import).pack(side="left")
         ttk.Button(buttons, text="导出已修改…", command=self._export).pack(side="right")
+        if HAS_MAKER:
+            self._add_maker_button(parent)
 
     def _build_editor(self, parent: ttk.Frame) -> None:
         tools = ttk.Frame(parent)
@@ -462,7 +384,12 @@ class WorkbenchWindow(tk.Toplevel):
 
     def _build_field(self, parent: ttk.Frame, row: int, spec: tuple[str, str, str, str, bool]) -> None:
         path, label, kind, hint, testable = spec
-        ttk.Label(parent, text=label, width=12, anchor="w").grid(row=row * 2, column=0, sticky="nw", padx=(6, 4), pady=(7, 0))
+        name = ttk.Frame(parent)
+        name.grid(row=row * 2, column=0, sticky="nw", padx=(6, 4), pady=(7, 0))
+        ttk.Label(name, text=label, width=12, anchor="w").pack(side="left")
+        if hint:
+            HintButton(name, hint, area=parent, wraplength=440,
+                       grid={"row": row * 2 + 1, "column": 1, "columnspan": 2, "sticky": "w"}).pack(side="left")
         var: Any
         if kind == "text":
             widget: Any = tk.Text(parent, height=3, wrap="word", undo=True, font=("Consolas", 10))
@@ -480,9 +407,6 @@ class WorkbenchWindow(tk.Toplevel):
         if testable:
             ttk.Button(parent, text="▶", width=3, command=lambda p=path: self._test_field(p)).grid(
                 row=row * 2, column=2, padx=(4, 6), pady=(7, 0), sticky="n")
-        if hint:
-            ttk.Label(parent, text=hint, foreground="#7a8590", wraplength=470, justify="left").grid(
-                row=row * 2 + 1, column=1, sticky="w")
         self.fields[path] = {"kind": kind, "var": var, "widget": widget, "label": label}
 
     def _build_results(self, parent: ttk.Frame) -> None:
@@ -494,6 +418,8 @@ class WorkbenchWindow(tk.Toplevel):
         self._build_suggest_tab()
         self._build_diff_tab()
         self._build_compare_tab()
+        if HAS_MAKER:
+            self._build_maker_tab()
         help_page = ttk.Frame(self.result_tabs)
         self.result_tabs.add(help_page, text="帮助")
         help_text = tk.Text(help_page, wrap="word", font=("Segoe UI", 10))
@@ -729,7 +655,7 @@ class WorkbenchWindow(tk.Toplevel):
         if path and self._ensure_rpc():
             self._load_path(path, append=bool(self.rows))
 
-    def _load_path(self, path: str, *, append: bool) -> None:
+    def _load_path(self, path: str, *, append: bool, on_loaded: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.status_var.set(f"正在读取 {path} …")
 
         def on_reply(message: dict[str, Any]) -> None:
@@ -751,6 +677,8 @@ class WorkbenchWindow(tk.Toplevel):
             if not self.current_key and self.rows:
                 first = next(iter(self.rows))
                 self.source_tree.selection_set(first)
+            if on_loaded is not None:
+                on_loaded(result)
 
         self.client.send("load", {"path": path, "append": append}, on_reply=on_reply)
 
@@ -1062,10 +990,6 @@ class WorkbenchWindow(tk.Toplevel):
         self.status_var.set("运行中…")
 
     # -- running jobs --------------------------------------------------------------
-    def _version(self, *, allow_both: bool = False) -> str:
-        value = APP_VERSION_LABELS.get(self.version_var.get(), "1.1.1")
-        return value if (value != "both" or allow_both) else "1.1.1"
-
     def _begin_job(self, kind: str, method: str, params: dict[str, Any], *, clear_log: bool = False) -> None:
         if not self.current_key:
             self.status_var.set("先在左侧选择一条书源")
@@ -1099,28 +1023,30 @@ class WorkbenchWindow(tk.Toplevel):
         for button in (self.debug_button, self.step_button, self.validate_button, self.compare_button):
             button.configure(state=state)
         self.stop_button.configure(state="normal" if running else "disabled")
+        if HAS_MAKER:
+            self._maker_job_buttons(running)
 
     def _finish_job(self) -> None:
         self.job = None
         self.progress.stop()
         self._set_job_buttons(False)
         self._hide_pause()
+        if HAS_MAKER:
+            self._maker_job_finished()
 
     def _debug(self, step: bool) -> None:
         self._begin_job("debug", "debug", {
-            "key": self.key_var.get().strip(), "step": step, "appVersion": self._version(),
-            "timeout": self.source_timeout, "pickBook": 0, "pickChapter": 0}, clear_log=True)
+            "key": self.key_var.get().strip(), "step": step,
+            "timeout": max(60, self.source_timeout), "pickBook": 0, "pickChapter": 0}, clear_log=True)
 
     def _validate(self) -> None:
         self._begin_job("validate", "validate", {
-            "appVersion": self._version(allow_both=True), "quickTimeout": self.quick_timeout,
+            "quickTimeout": self.quick_timeout,
             "sourceTimeout": self.source_timeout, "rounds": 1, "trace": True}, clear_log=True)
 
     def _compare(self) -> None:
-        if self.version_var.get() and APP_VERSION_LABELS.get(self.version_var.get()) == "both":
-            self.status_var.set("对比按 1.1.1 进行（两版只用于「校验此源」）")
         self._begin_job("compare", "compare", {
-            "appVersion": self._version(), "quickTimeout": self.quick_timeout, "sourceTimeout": self.source_timeout,
+            "quickTimeout": self.quick_timeout, "sourceTimeout": self.source_timeout,
             "rounds": 1})
         self._log_line("▶ 修复前后对比：先验证原始书源，再验证当前书源…", "pause")
 
@@ -1166,12 +1092,9 @@ class WorkbenchWindow(tk.Toplevel):
             if status != "cancelled" and done.get("eventCount"):
                 self._suggest()
         elif kind == "validate":
-            results = done.get("results") or {}
-            if len(results) == 1:
-                result = next(iter(results.values()))
+            result = done.get("result") or {}
+            if result:
                 self.row_verdict[key] = (result.get("verdictZh") or "", str(result.get("responseTimeMs") or ""))
-            elif results:
-                self.row_verdict[key] = (done.get("compatibility") or "", "")
             self._update_row(key)
         elif kind == "compare":
             self._fill_compare(done)
@@ -1261,7 +1184,7 @@ class WorkbenchWindow(tk.Toplevel):
         raw = self.rt_raw_var.get()
         params: dict[str, Any] = {
             "sourceKey": self.current_key, "field": field, "rule": self.rt_rule.get("1.0", "end-1c").strip() or None,
-            "itemIndex": int(self.rt_item_var.get() or 0), "appVersion": self._version(), "online": bool(self.rt_online_var.get()),
+            "itemIndex": int(self.rt_item_var.get() or 0), "online": bool(self.rt_online_var.get()),
         }
         if raw.isdigit():
             params["rawId"] = int(raw)
@@ -1317,7 +1240,7 @@ class WorkbenchWindow(tk.Toplevel):
             if items:
                 self.status_var.set(f"{self.status_var.get()} · 建议 {len(items)} 条（见「建议」页）")
 
-        self.client.send("suggest", {"sourceKey": self.current_key, "appVersion": self._version(),
+        self.client.send("suggest", {"sourceKey": self.current_key,
                                      "keepSourceUrl": bool(self.keep_url_var.get())}, on_reply=on_reply)
 
     @staticmethod
@@ -1365,8 +1288,7 @@ class WorkbenchWindow(tk.Toplevel):
         item = self._selected_suggestion()
         if item is None:
             return
-        params = {"sourceKey": self.current_key, "suggestionId": item["id"], "online": online,
-                  "appVersion": self._version()}
+        params = {"sourceKey": self.current_key, "suggestionId": item["id"], "online": online}
         if online:
             self._begin_job_for_preview(item, params)
             return
@@ -1447,7 +1369,7 @@ class WorkbenchWindow(tk.Toplevel):
             messagebox.showinfo("已导出", f"已导出 {result['count']} 条书源：\n{path}\n修复报告：\n{report}", parent=self)
 
         self.client.send("export", {"onlyChanged": True, "path": path, "reportPath": report, "stamp": True,
-                                    "keepSourceUrl": bool(self.keep_url_var.get()), "appVersion": self._version()},
+                                    "keepSourceUrl": bool(self.keep_url_var.get())},
                          on_reply=on_reply)
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -1457,6 +1379,8 @@ class WorkbenchWindow(tk.Toplevel):
         except (tk.TclError, ValueError):
             pass
         self.client.kill()
+        if HAS_MAKER:
+            self._purge_made_files(mine=True)
         self.destroy()
 
 
@@ -1473,9 +1397,14 @@ def self_test() -> int:
     root.withdraw()
     try:
         window = WorkbenchWindow(root, child_command=lambda: [sys.executable], start_rpc=False)
+        window.withdraw()  # before the first layout pass: the self-test must never put a window on the screen
         window.update_idletasks()
         count = _count_widgets(window)
         missing = [path for specs in FIELD_SPEC.values() for (path, *_rest) in specs if path not in window.fields]
+        if window.winfo_viewable():
+            missing.append("the window was shown")
+        if HAS_MAKER:
+            missing.extend(maker_page.self_test_problems(window))
         window.destroy()
     finally:
         root.destroy()

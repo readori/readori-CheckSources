@@ -19,6 +19,7 @@ import functools
 import hashlib
 import http.cookiejar
 import io
+import itertools
 import json
 import math
 import os
@@ -33,15 +34,15 @@ import threading
 import unicodedata
 import warnings
 import zlib
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 import html.entities as _html_entities
 import html.parser as _html_parser_module
 from html import escape as html_escape, unescape as html_unescape
 from pathlib import Path
-from typing import Any, Callable, Iterable
-from urllib.parse import parse_qs, quote, quote_plus, unquote, unquote_to_bytes, urljoin, urlparse, urlunparse
+from typing import Any, Callable, Iterable, NamedTuple
+from urllib.parse import parse_qs, quote, quote_plus, unquote, unquote_to_bytes, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -74,7 +75,7 @@ try:
 except (ImportError, OSError):
     Cipher = algorithms = modes = None
 
-# R143: App version profiles. Loaded as a package module (CLI / PyInstaller) or, from scripts/tests, as a
+# R143: App rules (version, limits, verdict). Loaded as a package module (CLI / PyInstaller) or, from scripts/tests, as a
 # top-level module with the validator directory on sys.path; both must resolve the same app_profiles module.
 try:
     from . import app_profiles  # type: ignore[attr-defined]
@@ -87,6 +88,18 @@ try:
     from . import debug_trace as _dbg  # type: ignore[attr-defined]
 except ImportError:
     import debug_trace as _dbg  # type: ignore[no-redef]
+
+# A rule's XPath, evaluated the way the App does.
+try:
+    from . import app_xpath  # type: ignore[attr-defined]
+except ImportError:
+    import app_xpath  # type: ignore[no-redef]
+
+# A rule's regular expressions, read the way the App (ICU) reads them.
+try:
+    from . import icu_regex  # type: ignore[attr-defined]
+except ImportError:
+    import icu_regex  # type: ignore[no-redef]
 
 # R145b: every outbound request of the engine goes through net_guard's GuardedSession (per-hop SSRF check, connection
 # pinned to a validated address, policy from net_guard.network_policy_scope / set_network_policy).
@@ -128,11 +141,6 @@ class _GuardedRequests:
 
 
 requests = _GuardedRequests()
-
-DEFAULT_APP_VERSION = app_profiles.DEFAULT_APP_VERSION
-app_profile_scope = app_profiles.app_profile_scope
-current_app_version = app_profiles.current_app_version
-
 
 def configure_rar_extractor() -> None:
     if rarfile is None:
@@ -182,14 +190,18 @@ FALLBACK_KEYWORDS = [
 
 REQUEST_TIMEOUT = 20
 REQUEST_CONNECT_TIMEOUT = 6
+APP_REQUEST_TIMEOUT = 30
 DEFAULT_BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/123.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": app_profiles.APP_DEFAULT_USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+# R334: NetworkManager.swift:369-401 / NetworkConfigService.swift:134. The Referer (source base URL) is added
+# per source in `make_runtime`.
+APP_DEFAULT_REQUEST_HEADERS = {
+    "User-Agent": app_profiles.APP_DEFAULT_USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 QUICKJS_TIME_LIMIT_SECONDS = 2
 QUICKJS_MEMORY_LIMIT_BYTES = 32 * 1024 * 1024
@@ -215,6 +227,8 @@ NODE_DYNAMIC_REQUESTS_PER_REPLAY = 8
 
 warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+# `[[`, `--` in a set of a rule's regex: Python may read them another way one day. `icu_regex` escapes them; this is for the few other places.
+warnings.filterwarnings("ignore", message=r"Possible (nested set|set )", category=FutureWarning)
 
 
 # R149 (B10): attribute values of `BeautifulSoup(..., "html.parser")` come out of CPython's `html.parser`, which runs
@@ -263,6 +277,7 @@ class SourceValidationDeadlineExceeded(TimeoutError):
 
 
 def begin_source_validation_deadline(seconds: float) -> None:
+    _thread_local.source_validation_limit = seconds
     _thread_local.source_validation_deadline = (
         time.monotonic() + seconds if seconds > 0 else None
     )
@@ -424,6 +439,17 @@ class RuleRuntime:
     # "automatic" (bound except while a list rule is evaluated).
     book_binding: str = "automatic"
     book_list_depth: int = 0
+    # RuleContext.allInOneGroups: what each item of a `:regex` list matched (whole match -> its groups), for `$1` … in the field rules.
+    all_in_one_groups: dict[str, list[str]] | None = None
+    # R337: the names a detail rule put that are not saved with the book (`store_put_variable`); None outside the detail page.
+    put_not_kept: set[str] | None = None
+    # R337: the detail page as it came (the App keeps it for a table of contents on the same page), and whether the sample book turned out
+    # to be gone from the site (404 / 410 / 「已下架」).
+    detail_page_body: str = ""
+    toc_request_failed: bool = False
+    sample_removed: bool = False
+    # The names `@put` stored while a search / discovery item is read (None elsewhere), see `_drop_unkept_item_variables`.
+    rule_put_names: set[str] | None = None
     # Shared (by reference) across RuleRuntime(**{**runtime.__dict__, ...})
     # child copies, so the validation stage that owns a runtime sees every
     # script error/compat warning recorded by its child runtimes.
@@ -440,10 +466,22 @@ class RuleRuntime:
     # {"kinds": [...], "failuresAtFirst": int | None, "failures": int}.
     allows_user_interaction: bool = True
     interaction_state: dict | None = None
-    # R151: the discovery candidate fetch_book_candidates() selected after a passing search (App doCheckSource's
-    # `.discovery` candidate): {"bookUrl", "base", "variables", "author", "reused"}. Report/validation metadata only;
-    # it is never read by rule evaluation. Serialisable, so the quick-scan seed can carry it.
+    # R334: the Referer `make_runtime` added on its own (App default header), "" when the source sets one or there is none.
+    source_default_referer: str = ""
+    # R344: the source itself, see `_regex_does_not_count`. It is never read by rule evaluation.
+    source_rules: dict | None = None
+    # R151: the book fetch_book_candidates() found through the discovery (App doCheckSource's `.discovery` candidate):
+    # {"bookUrl", "base", "variables", "author"}. It is never read by rule evaluation.
     explore_candidate: dict | None = None
+    # R339: the discovery has no category that can be requested (`发现规则为空`, which fails nothing).
+    explore_link_empty: bool = False
+    # R340: what the search and the table of contents found out besides the book.
+    search_keyword: str = ""  # the word that found the book, when it is not the source's own
+    search_interval_seconds: int = 0  # the site asks to wait this long between two searches; the search was not carried out
+    search_needs_user: bool = False  # R347: the same page wants a login or a verification first: waiting does not help
+    search_unsettled: bool = False  # waiting or a second word would have needed more time than this stage has
+    toc_may_be_incomplete: bool = False
+    content_refusal: str = ""  # R347: the page of a volume row that came without a text is no chapter but this (`app_profiles.refusal_kind`)
 
 
 class RuleScriptError(RuntimeError):
@@ -564,7 +602,201 @@ BLOCKED_BROWSER_AWAIT_MESSAGE = "验证结果为空"
 
 
 def new_interaction_state() -> dict[str, Any]:
-    return {"kinds": [], "failuresAtFirst": None, "failures": 0}
+    return {"kinds": [], "failuresAtFirst": None, "failures": 0, "appOnly": []}
+
+
+def note_app_only(runtime: RuleRuntime, reason: str) -> None:
+    """R334: the check just used something whose result on a PC says nothing about the App (`app_profiles.APP_ONLY_*`)."""
+    state = getattr(runtime, "interaction_state", None)
+    if isinstance(state, dict):
+        reasons = state.setdefault("appOnly", [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+
+def note_dropped_variable(runtime: RuleRuntime, value: str) -> None:
+    """A value too long to go on with the book is gone here as in the App, so the verdict stands; its length goes into the detail."""
+    if isinstance(runtime.interaction_state, dict):
+        known = runtime.interaction_state.get("droppedVariable") or 0
+        runtime.interaction_state["droppedVariable"] = max(known, app_profiles.utf16_length(value))
+
+
+def app_regex(pattern: str, flags: int = 0) -> Any:
+    """A rule's regex as the App compiles it (`icu_regex`). Raises `re.error`; when only this computer cannot run it, the result of the
+    source is no longer certain (`APP_ONLY_REGEX_SYNTAX`)."""
+    try:
+        return icu_regex.compile(pattern, flags)
+    except icu_regex.NotJudged:
+        _thread_local.unjudged_regex = 1
+        raise
+
+
+def _collect_unjudged_regex(state: Any) -> None:
+    """`app_regex` knows no runtime, so it leaves a mark on the thread; it joins the other reasons here."""
+    if getattr(_thread_local, "unjudged_regex", 0) and isinstance(state, dict):
+        _thread_local.unjudged_regex = 0
+        reasons = state.setdefault("appOnly", [])
+        if app_profiles.APP_ONLY_REGEX_SYNTAX not in reasons:
+            reasons.append(app_profiles.APP_ONLY_REGEX_SYNTAX)
+
+
+def app_only_reasons(runtime: RuleRuntime) -> list[str]:
+    state = getattr(runtime, "interaction_state", None)
+    _collect_unjudged_regex(state)
+    return list(state.get("appOnly") or []) if isinstance(state, dict) else []
+
+
+def stash_app_only(runtime: RuleRuntime) -> list[str]:
+    """R334: take the reasons noted so far away, so that a discovery chain collects its own (`restore_app_only` puts them back)."""
+    before = app_only_reasons(runtime)
+    state = getattr(runtime, "interaction_state", None)
+    if isinstance(state, dict):
+        state["appOnly"] = []
+    return before
+
+
+def restore_app_only(runtime: RuleRuntime, before: list[str]) -> None:
+    """The discovery chain did not fail: its reasons and the earlier ones both count. (When it failed, only its own do: a failure that
+    needed nothing from the App is certain, whatever the search chain used.)"""
+    own = app_only_reasons(runtime)
+    state = getattr(runtime, "interaction_state", None)
+    if isinstance(state, dict):
+        state["appOnly"] = list(dict.fromkeys([*before, *own]))
+
+
+def begin_app_limit_marks() -> None:
+    """Forget the page, HTML and regex sizes of the previous source (per thread; it may have ended with an exception)."""
+    _thread_local.largest_response = 0
+    _thread_local.largest_markup_input = 0
+    _thread_local.largest_regex_input = 0
+    _thread_local.unjudged_regex = 0
+
+
+def _note_input(attribute: str, text: str, limit: int) -> None:
+    if app_profiles.longer_than(text, limit):
+        length = app_profiles.utf16_length(text)
+        setattr(_thread_local, attribute, max(int(getattr(_thread_local, attribute, 0) or 0), length))
+
+
+def note_regex_input(text: str, pattern: str = "", extracts: bool = False) -> None:
+    """The App's check only gives the first `APP_CHECK_REGEX_INPUT_LIMIT` characters to a rule's regex, skips a very long regex, and gets
+    nothing out of a risky one (`extracts`: not for a `##` replacement) from a longer text; remember that this one was longer."""
+    limit = app_profiles.APP_CHECK_REGEX_INPUT_LIMIT
+    if app_profiles.longer_than(pattern, app_profiles.APP_CHECK_REGEX_PATTERN_LIMIT):
+        limit = 0
+    elif extracts and app_profiles.longer_than(text, app_profiles.APP_CHECK_RISKY_REGEX_INPUT_LIMIT) and app_profiles.is_risky_regex(pattern):
+        limit = app_profiles.APP_CHECK_RISKY_REGEX_INPUT_LIMIT
+    _note_input("largest_regex_input", text, limit)
+
+
+@contextlib.contextmanager
+def _only_the_result_counts(rule: Any):
+    """A field the verdict does not depend on (the name on the detail page, the next page of a list, …): how long its input is does not
+    matter - unless the rule runs a script, which may fail on half a page, or stores a variable for a later stage."""
+    before = {name: getattr(_thread_local, name, 0) for name in ("largest_markup_input", "largest_regex_input", "unjudged_regex")}
+    try:
+        yield
+    finally:
+        text = str(rule or "").lower()
+        if not any(mark in text for mark in ("@js:", "<js>", "@put:", "{{")):
+            for name, value in before.items():
+                setattr(_thread_local, name, value)
+
+
+_READS_THE_BOOK = re.compile(r"\b(?:book|chapter)\s*[.\[),;]")
+
+
+@contextlib.contextmanager
+def _regex_does_not_count(rule: Any, runtime: RuleRuntime):
+    """R344: author, word count, update time, ... of a row: when this computer cannot read their regex, the verdict is as certain as before -
+    unless the rule runs a script or stores a variable, or a script of the source may read what it gave (`book.kind`, `chapter.tag`)."""
+    before = getattr(_thread_local, "unjudged_regex", 0)
+    try:
+        yield
+    finally:
+        if not before and getattr(_thread_local, "unjudged_regex", 0):
+            text = str(rule or "").lower()
+            if not any(mark in text for mark in ("@js:", "<js>", "@put:", "{{")) and isinstance(runtime.source_rules, dict) and (
+                    not _READS_THE_BOOK.search(json.dumps(runtime.source_rules, ensure_ascii=False, default=str))):
+                _thread_local.unjudged_regex = 0
+
+
+def note_rule_input(text: str) -> None:
+    """R337: and only the first `APP_CHECK_MARKUP_INPUT_LIMIT` characters of an HTML page to a field rule. (JSON may be as long as a
+    response may be, `APP_CHECK_RESPONSE_LIMIT`; list rules always see the whole page.)"""
+    if len(text) * 2 > app_profiles.APP_CHECK_MARKUP_INPUT_LIMIT and not detect_content_is_json(text):
+        _note_input("largest_markup_input", text, app_profiles.APP_CHECK_MARKUP_INPUT_LIMIT)
+
+
+def _largest_seen(state: dict[str, Any] | None, attribute: str) -> int:
+    """The larger of this thread's mark and the one that came with the quick scan's state."""
+    return max(int(getattr(_thread_local, attribute, 0) or 0), int((state or {}).get(attribute) or 0))
+
+
+def option_requests_webview(options: dict[str, Any] | None) -> bool:
+    """Legado UrlOption.useWebView: set and not "" / false / "false"."""
+    value = (options or {}).get("webView")
+    return value is not None and str(value).strip().lower() not in ("", "false")
+
+
+# (what is remembered, from which size on, the field of the detail, the reason); HTML and regex sizes are only remembered when they are too long
+_APP_LIMIT_MARKS = (
+    ("largest_response", app_profiles.APP_CHECK_RESPONSE_LIMIT, "largestResponseBytes", app_profiles.APP_ONLY_LARGE_PAGE),
+    ("largest_markup_input", 0, "largestHtmlInputChars", app_profiles.APP_ONLY_LONG_HTML),
+    ("largest_regex_input", 0, "largestRegexInputChars", app_profiles.APP_ONLY_LONG_REGEX),
+)
+
+
+def note_app_limits(runtime: RuleRuntime) -> None:
+    """Every stage worked here, but on more than the App's check would have looked at."""
+    for attribute, limit, _field, reason in _APP_LIMIT_MARKS:
+        if _largest_seen(runtime.interaction_state, attribute) > limit:
+            note_app_only(runtime, reason)
+
+
+def attach_app_only_reasons(detail: dict[str, Any], state: dict[str, Any] | None) -> None:
+    """R334 (`unverifiable_needs_app`): collect why this result cannot stand for the App. A source that failed for an unrelated, certain
+    reason keeps only what the check really touched; `app_verdict` turns a non-empty list into 「需在 App 确认」."""
+    state = {} if state is None and getattr(_thread_local, "unjudged_regex", 0) else state
+    _collect_unjudged_regex(state)
+    reasons = [str(item) for item in ((state or {}).get("appOnly") or [])]
+    failure = str(detail.get("failureReason") or "")
+    if failure == "content rule empty":  # the App has no text to show either, whatever the regex of an earlier rule gives
+        reasons = [item for item in reasons if item != app_profiles.APP_ONLY_REGEX_SYNTAX]
+    network = detail.get("networkError") if isinstance(detail.get("networkError"), dict) else {}
+    category = str(network.get("category") or "")
+    if category == "tls" and "unable to get local issuer certificate" in str(network.get("message") or "").lower():
+        reasons.append(app_profiles.APP_ONLY_TLS_CHAIN)
+    if category in ("http 403", "http 429", RATE_LIMITED_CATEGORY) or failure == "webView/paid content":
+        reasons.append(app_profiles.APP_ONLY_BLOCKED)
+    # The App's check gives up on a page over 2 MB (网站失效, NSURLError -1103) although the App reads it fine, and cuts what its rules
+    # look at: HTML at 512K, a regex input at 96K. `note_app_limits` turns a pass into 「需在 App 确认」 for that.
+    for attribute, limit, field, _reason in _APP_LIMIT_MARKS:
+        largest = _largest_seen(state, attribute)
+        if largest > limit:
+            if state is not None:
+                state[attribute] = largest  # travels from the quick scan to the full check
+            detail[field] = largest
+    if (state or {}).get("droppedVariable"):
+        detail["droppedVariableChars"] = state["droppedVariable"]
+    begin_app_limit_marks()
+    if reasons:
+        detail["appOnlyReasons"] = list(dict.fromkeys(reasons))
+
+
+def ran_out_of_time(detail: dict[str, Any] | None) -> bool:
+    """R334: the check stopped because time was up: the whole-source limit, or a request cut short by it (`timed out`)."""
+    network = (detail or {}).get("networkError")
+    return "timeout" in str((detail or {}).get("failureReason") or "") or (
+        isinstance(network, dict) and network.get("category") == "timed out"
+    )
+
+
+def mark_cut_by_deadline(detail: dict[str, Any], stage: str) -> None:
+    """R334: a request that ended because the source's time was up is 校验超时 in the App, not 网站失效. Call before the deadline is cleared."""
+    network = detail.get("networkError")
+    if _time_is_up() and isinstance(network, dict) and network.get("category") == "timed out":
+        detail["failureReason"] = f"{stage} timeout"
 
 
 def note_app_validation_failure(runtime: RuleRuntime) -> None:
@@ -577,6 +809,9 @@ def note_app_validation_failure(runtime: RuleRuntime) -> None:
 def record_suppressed_interaction(runtime: RuleRuntime, kind: str) -> None:
     state = getattr(runtime, "interaction_state", None)
     if not isinstance(state, dict) or not kind:
+        return
+    if kind == app_profiles.APP_ONLY_WEBVIEW:
+        note_app_only(runtime, kind)  # R334: `java.webView*` ran; it needs no user, so it is not a blocked interaction
         return
     kinds = state.setdefault("kinds", [])
     if state.get("failuresAtFirst") is None:
@@ -855,6 +1090,9 @@ def load_json_file(path: Path) -> list[dict[str, Any]]:
     return []
 
 
+REPAIR_BACKUP_MARK = ".修复前备份_"  # copies the repair keeps beside a file it updates; never read as sources
+
+
 def discover_json_files(json_dir: Path) -> list[Path]:
     jd = json_dir.resolve()
     if not jd.is_dir():
@@ -862,7 +1100,7 @@ def discover_json_files(json_dir: Path) -> list[Path]:
     out: list[Path] = []
     for path in sorted(jd.glob("*.json")):
         name = path.name.lower()
-        if name.startswith("validation_report_") or name.startswith("bookinfo_validated"):
+        if name.startswith("validation_report_") or name.startswith("bookinfo_validated") or REPAIR_BACKUP_MARK in name:
             continue
         out.append(path)
     return out
@@ -1222,19 +1460,18 @@ def response_url_differs_from_request(request_url: str, final_url: str) -> bool:
     carriers compare by their URL part."""
     request_part = parse_url_options(request_url or "")[0].strip()
     final_part = str(final_url or "").strip()
-    if app_profiles.current_app_profile().redirect_guard_ignores_url_fragment:
-        # R158 (G2, 1.1.2 `redirect_guard_ignores_url_fragment`; wenxue88 `https://host#{{key}}`): a fragment is never sent, so a response whose URL
-        # differs from the request only by it (`https://host#我的` vs `https://host/#%E6%88%91...`, `requests` re-quotes and adds the path slash)
-        # is not a redirect to a landing page. Both sides lose their fragment, then the usual compare runs.
-        request_part = request_part.split("#", 1)[0]
-        final_part = final_part.split("#", 1)[0]
+    # R158 (G2; sample-c `https://host#{{key}}`): a fragment is never sent, so a response whose URL
+    # differs from the request only by it (`https://host#我的` vs `https://host/#%E6%88%91...`, `requests` re-quotes and adds the path slash)
+    # is not a redirect to a landing page. Both sides lose their fragment, then the usual compare runs.
+    request_part = request_part.split("#", 1)[0]
+    final_part = final_part.split("#", 1)[0]
     # R155b (P3-5): `http://host` and `http://host/` are the same resource, not a redirect.
     request_part = request_part.rstrip("/")
     final_part = final_part.rstrip("/")
     if final_part == request_part:
         return False
-    if app_profiles.current_app_profile().redirect_guard_ignores_url_fragment and unquote(final_part) == unquote(request_part):
-        return False  # R158: URLs that differ only by percent-encoding are the same URL (App 1.1.2 guard)
+    if unquote(final_part) == unquote(request_part):
+        return False  # R158: URLs that differ only by percent-encoding are the same URL
     try:
         from requests.utils import requote_uri
 
@@ -1760,12 +1997,14 @@ def _resolve_js_template_expressions(
         }.get(source_name, "")
         regex = pattern.replace(r"\/", "/").replace(r"\\/", "/")
         try:
-            found = re.search(regex, source_value)
+            found = regex_search(re.compile(regex), source_value)
             if not found:
                 value = ""
             else:
                 index = int(index_text)
                 value = found.group(index) if index <= len(found.groups()) else ""
+        except SourceValidationDeadlineExceeded:
+            raise
         except Exception:
             value = ""
         runtime.variables = runtime.variables or {}
@@ -1787,11 +2026,13 @@ def _resolve_js_template_expressions(
         }.get(source_name, "")
         regex = pattern.replace(r"\/", "/").replace(r"\\/", "/")
         try:
-            found = re.search(regex, source_value)
+            found = regex_search(re.compile(regex), source_value)
             if not found:
                 return query_param_match_fallback(regex, source_value, int(index_text))
             index = int(index_text)
             return found.group(index) if index <= len(found.groups()) else ""
+        except SourceValidationDeadlineExceeded:
+            raise
         except Exception:
             return ""
 
@@ -1979,7 +2220,7 @@ def _resolve_js_template_expressions(
             install_quickjs_app_globals(ctx, runtime)
             java_api = _build_java_api_js(runtime)
             ctx.eval(java_api)
-            # No jsLib on this path: the plan only decides the profile's CryptoJS for the expression itself.
+            # No jsLib on this path: the plan only decides CryptoJS for the expression itself.
             fast_plan = app_profiles.app_js_setup_plan("", inner)
             install_quickjs_app_cryptojs(ctx, fast_plan, "jslib")
             install_quickjs_app_cryptojs(ctx, fast_plan, "code")
@@ -2094,7 +2335,7 @@ def resolve_template(
             continue
         if "${" in out and not key.startswith("{{"):
             # R156 (searchjs Q): `${page}` / `${key}` is a JS template literal placeholder, not a legacy `{page}` token (the App
-            # has no single-brace replacement; `$1` left the POST body of "笔趣小说" with `page=$1`).
+            # has no single-brace replacement; `$1` left the POST body of "示例小说" with `page=$1`).
             out = re.sub(r"(?<!\$)" + re.escape(key), lambda _match, _value=value: _value, out)
         else:
             out = out.replace(key, value)
@@ -2670,9 +2911,9 @@ function __readoriBufferFromBytes(value) {
     return Buffer.from(String(value || ''), 'utf8');
 }
 if (typeof Array.prototype.toArray !== 'function') {
-    // R158 (E, BOTH profiles): Rhino's NativeJavaList enumerates only the indices (`for (i in list)`), and the App installs this helper with
-    // _readoriDefineHidden (JSEngine.swift `Array.prototype.toArray`, already in the 1.1.1 build: `git show HEAD:Readori/Core/Engine/JSEngine.swift`
-    // ~8686); an enumerable one made `for (i in $)` visit "toArray" as the last key (czbooks: `$[i].select` is not a function). The other
+    // R158 (E): Rhino's NativeJavaList enumerates only the indices (`for (i in list)`), and the App installs this helper with
+    // _readoriDefineHidden (JSEngine.swift `Array.prototype.toArray`, `git show HEAD:Readori/Core/Engine/JSEngine.swift`
+    // ~8686); an enumerable one made `for (i in $)` visit "toArray" as the last key (sample-o: `$[i].select` is not a function). The other
     // list helpers keep their `js_list_helpers_non_enumerable` gating.
     Object.defineProperty(Array.prototype, 'toArray', { value: function(){ return this; }, writable: true, configurable: true, enumerable: false });
 }
@@ -2706,7 +2947,13 @@ function __readoriInteractionBlocked(kind) {
     }
     return false;
 }
-// Binary-safe (latin1) base64 for the prelude itself: the App-semantics global atob/btoa are UTF-8 and would
+// R334: `java.webView*` / a `webView` URL option renders the page in the App; the validator only has the raw source.
+function __readoriNoteWebView() {
+    try {
+        if (typeof __readoriRecordSuppressedInteraction === 'function') __readoriRecordSuppressedInteraction('webView');
+    } catch (error) {}
+}
+// Binary-safe (latin1) base64 for the prelude itself, so a source that replaces the global atob/btoa cannot
 // corrupt binary data.
 var __readoriB64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 function __readoriLatin1Btoa(input) {
@@ -3233,71 +3480,66 @@ var Packages = {
     android: { util: { Base64: Base64 }, os: { Build: AndroidBuild } },
     cn: { hutool: { core: { util: { ZipUtil: ZipUtil } } } }
 };
-// R158 D1 (1.1.2 `js_hutool_base64_shim`; gongzicp jsLib `var base64 = Packages.cn.hutool.core.codec.Base64`): hutool is on Legado's classpath.
+// R158 D1 (sample-q jsLib `var base64 = Packages.cn.hutool.core.codec.Base64`): hutool is on Legado's classpath.
 // A String argument is taken as UTF-8 bytes; encode / encodeStr / encodeUrlSafe (no padding) / encodeWithoutPadding answer a String (the
 // 3-argument encode answers byte[]), decode answers byte[], decodeStr UTF-8 text. Mirrors App `JSEngine` HutoolBase64.
-if (typeof __readoriHutoolBase64 !== 'undefined' && __readoriHutoolBase64) {
-    Packages.cn.hutool.core.codec = { Base64: (function() {
-        function utf8Bytes(value) {
-            if (value === null || value === undefined) return [];
-            if (typeof value === 'string' || Object.prototype.toString.call(value) === '[object String]') {
-                var raw = unescape(encodeURIComponent(String(value)));
-                var out = [];
-                for (var i = 0; i < raw.length; i++) out.push(raw.charCodeAt(i) & 255);
-                return out;
-            }
-            return __readoriToByteArray(value);
+Packages.cn.hutool.core.codec = { Base64: (function() {
+    function utf8Bytes(value) {
+        if (value === null || value === undefined) return [];
+        if (typeof value === 'string' || Object.prototype.toString.call(value) === '[object String]') {
+            var raw = unescape(encodeURIComponent(String(value)));
+            var out = [];
+            for (var i = 0; i < raw.length; i++) out.push(raw.charCodeAt(i) & 255);
+            return out;
         }
-        function encodeText(value, urlSafe, padded) {
-            var text = Base64.getEncoder().encodeToString(utf8Bytes(value));
-            if (urlSafe) text = text.replace(/\+/g, '-').replace(/\//g, '_');
-            if (urlSafe || !padded) text = text.replace(/=+$/, '');
+        return __readoriToByteArray(value);
+    }
+    function encodeText(value, urlSafe, padded) {
+        var text = Base64.getEncoder().encodeToString(utf8Bytes(value));
+        if (urlSafe) text = text.replace(/\+/g, '-').replace(/\//g, '_');
+        if (urlSafe || !padded) text = text.replace(/=+$/, '');
+        return text;
+    }
+    function decodeBytes(value) {
+        var text = (typeof value === 'string') ? value : __readoriBytesToUtf8(value);
+        text = String(text || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+        while (text.length % 4 !== 0) text += '=';
+        return Base64.decode(text, 0);
+    }
+    return {
+        encode: function(value, isMultiLine, isUrlSafe) {
+            var text = encodeText(value, arguments.length > 2 && !!isUrlSafe, true);
+            if (arguments.length > 2) return __readoriSignedBytes(utf8Bytes(text));
             return text;
+        },
+        encodeStr: function(value, isMultiLine, isUrlSafe) { return encodeText(value, arguments.length > 2 && !!isUrlSafe, true); },
+        encodeUrlSafe: function(value) { return encodeText(value, true, false); },
+        encodeWithoutPadding: function(value) { return encodeText(value, false, false); },
+        decode: function(value) { return decodeBytes(value); },
+        decodeStr: function(value) { return __readoriBytesToUtf8(decodeBytes(value)); },
+        isBase64: function(value) {
+            var text = String(value === undefined || value === null ? '' : value);
+            return text.length > 0 && /^[A-Za-z0-9+\/_\-\s]*={0,2}$/.test(text);
         }
-        function decodeBytes(value) {
-            var text = (typeof value === 'string') ? value : __readoriBytesToUtf8(value);
-            text = String(text || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-            while (text.length % 4 !== 0) text += '=';
-            return Base64.decode(text, 0);
-        }
-        return {
-            encode: function(value, isMultiLine, isUrlSafe) {
-                var text = encodeText(value, arguments.length > 2 && !!isUrlSafe, true);
-                if (arguments.length > 2) return __readoriSignedBytes(utf8Bytes(text));
-                return text;
-            },
-            encodeStr: function(value, isMultiLine, isUrlSafe) { return encodeText(value, arguments.length > 2 && !!isUrlSafe, true); },
-            encodeUrlSafe: function(value) { return encodeText(value, true, false); },
-            encodeWithoutPadding: function(value) { return encodeText(value, false, false); },
-            decode: function(value) { return decodeBytes(value); },
-            decodeStr: function(value) { return __readoriBytesToUtf8(decodeBytes(value)); },
-            isBase64: function(value) {
-                var text = String(value === undefined || value === null ? '' : value);
-                return text.length > 0 && /^[A-Za-z0-9+\/_\-\s]*={0,2}$/.test(text);
-            }
-        };
-    })() };
-}
-// R158 (1.1.2 `js_str_response_shim`; asgportal loginCheckJs `Packages.io.legado.app.help.http.StrResponse(result.url(), body)`): Legado's
-// StrResponse(url, body) constructor (StrResponse.kt: status 200, no headers) as a response object like `java.getStrResponse`.
-if (typeof __readoriStrResponseShim !== 'undefined' && __readoriStrResponseShim) {
-    // The first argument may also be an existing response object (its url(), like the App's shim); the namespace is merged, not replaced.
-    Packages.io = Packages.io || {};
-    Packages.io.legado = Packages.io.legado || {};
-    Packages.io.legado.app = Packages.io.legado.app || {};
-    Packages.io.legado.app.help = Packages.io.legado.app.help || {};
-    Packages.io.legado.app.help.http = Packages.io.legado.app.help.http || {};
-    Packages.io.legado.app.help.http.StrResponse = function(urlOrResponse, body) {
-        var responseUrl = (urlOrResponse && typeof urlOrResponse.url === 'function')
-            ? String(urlOrResponse.url() || '')
-            : String(urlOrResponse === undefined || urlOrResponse === null ? '' : urlOrResponse);
-        return __readoriResponseObject((body === undefined || body === null) ? '' : String(body), responseUrl, 200, {}, {});
     };
-}
-// R158 (1.1.2 `js_json_object_result_get`; asgportal `result.get("statusTips")`): a JSON-object `result` is a Java Map in Legado (AnalyzeRule
+})() };
+// R158 (sample-ad loginCheckJs `Packages.io.legado.app.help.http.StrResponse(result.url(), body)`): Legado's
+// StrResponse(url, body) constructor (StrResponse.kt: status 200, no headers) as a response object like `java.getStrResponse`.
+// The first argument may also be an existing response object (its url(), like the App's shim); the namespace is merged, not replaced.
+Packages.io = Packages.io || {};
+Packages.io.legado = Packages.io.legado || {};
+Packages.io.legado.app = Packages.io.legado.app || {};
+Packages.io.legado.app.help = Packages.io.legado.app.help || {};
+Packages.io.legado.app.help.http = Packages.io.legado.app.help.http || {};
+Packages.io.legado.app.help.http.StrResponse = function(urlOrResponse, body) {
+    var responseUrl = (urlOrResponse && typeof urlOrResponse.url === 'function')
+        ? String(urlOrResponse.url() || '')
+        : String(urlOrResponse === undefined || urlOrResponse === null ? '' : urlOrResponse);
+    return __readoriResponseObject((body === undefined || body === null) ? '' : String(body), responseUrl, 200, {}, {});
+};
+// R158 (sample-ad `result.get("statusTips")`): a JSON-object `result` is a Java Map in Legado (AnalyzeRule
 // binds the parsed JSON), so `get(key)` answers the value or null. Non-enumerable like the other helpers.
-if (typeof __readoriJsonResultGet !== 'undefined' && __readoriJsonResultGet
-    && typeof result === 'object' && result !== null && !Array.isArray(result) && typeof result.get === 'undefined') {
+if (typeof result === 'object' && result !== null && !Array.isArray(result) && typeof result.get === 'undefined') {
     try {
         Object.defineProperty(result, 'get', { value: function(key) { var v = this[key]; return v === undefined ? null : v; }, configurable: true, writable: true, enumerable: false });
     } catch (error) {}
@@ -3539,11 +3781,9 @@ function __readoriCacheClear() {
     }
 }
 function __readoriHide(obj, name, value) {
-    // R157 (js baidu, 1.1.2): Rhino's NativeJavaList enumerates only the indices (`for (i in list)`), so the helpers are not
-    // enumerable; 1.1.1 keeps them as plain (enumerable) properties.
-    if (typeof __readoriListNonEnumerable !== 'undefined' && __readoriListNonEnumerable) {
-        try { Object.defineProperty(obj, name, { value: value, writable: true, configurable: true, enumerable: false }); return; } catch (error) {}
-    }
+    // R157 (js baidu): Rhino's NativeJavaList enumerates only the indices (`for (i in list)`), so the helpers are not
+    // enumerable.
+    try { Object.defineProperty(obj, name, { value: value, writable: true, configurable: true, enumerable: false }); return; } catch (error) {}
     obj[name] = value;
 }
 function __readoriListArray(values) {
@@ -3577,7 +3817,7 @@ var __readoriS2TMap = {
     '风':'風','梦':'夢','险':'險','军':'軍','竞':'競','辈':'輩','选':'選','择':'擇','录':'錄'
 };
 function __readoriConvertChinese(value, map) {
-    // R159 (czbooks): one regex pass over the CJK characters instead of a per-character `out +=` loop (a 262 KB page took 4 s, over the 2 s
+    // R159 (sample-o): one regex pass over the CJK characters instead of a per-character `out +=` loop (a 262 KB page took 4 s, over the 2 s
     // QuickJS limit, and the interrupted script came back as ""). Same result as the loop: only single-character keys of the map apply.
     var text = String(value === undefined || value === null ? '' : value);
     if (!text) return '';
@@ -4195,7 +4435,7 @@ function __readoriSevenZipEntryString(url, entryName, charset) {
     if (bytes === null || bytes === undefined) return '';
     return __readoriBytesToString(bytes, charset || 'UTF-8');
 }
-// R158 (asgportal `java.ajax(url, {"method": "post", body: "..."})`): the options are Legado's lenient JSON (UrlOption is read with Gson
+// R158 (sample-ad `java.ajax(url, {"method": "post", body: "..."})`): the options are Legado's lenient JSON (UrlOption is read with Gson
 // lenient: bare keys, single quotes, trailing commas); the App parses them with UrlWithOptions.parse + LegadoLenientJSON. Turn them into
 // strict JSON text (data only: no expressions are evaluated).
 function __readoriLenientJsonText(text) {
@@ -4352,12 +4592,42 @@ function __readoriResponseObject(body, finalUrl, status, responseHeaders, respon
     try { Object.defineProperty(out, 'length', { get: function() { return text.length; } }); } catch (error) {}
     return out;
 }
-function __readoriLookupResponseFixture(url) {
-    if (typeof __readoriResponseFixtures === 'undefined' || !__readoriResponseFixtures) return null;
+function __readoriDescribeRequest(url, method, body, requestHeaders, followRedirects) {
     var parsed = __readoriParseUrlOptions(url);
-    var target = String(parsed.url || url || '');
-    var resolved = __readoriResolveUrl(target);
-    var fixture = __readoriResponseFixtures[String(url || '')] || __readoriResponseFixtures[target] || __readoriResponseFixtures[resolved];
+    var options = parsed.options || {};
+    var sentBody = options.body === undefined || options.body === null ? body : options.body;
+    if (sentBody && typeof sentBody === 'object') {
+        try { sentBody = JSON.stringify(sentBody); } catch (error) { sentBody = String(sentBody); }
+    }
+    return {
+        raw: String(url || ''),
+        written: String(parsed.url || url || ''),
+        url: __readoriResolveUrl(parsed.url),
+        method: String(options.method || method || 'GET').toUpperCase(),
+        body: String(sentBody || ''),
+        headers: __readoriMergeHeaders(requestHeaders || {}, options.headers || {}),
+        followRedirects: followRedirects !== false,
+        webView: !!options.webView && String(options.webView).toLowerCase() !== 'false'
+    };
+}
+// What makes two requests the same one: script_request_key in Python writes the same text.
+function __readoriRequestKey(address, request) {
+    var pairs = [];
+    Object.keys(request.headers).forEach(function(name) {
+        var value = request.headers[name];
+        if (value !== null && value !== undefined) pairs.push([name.toLowerCase(), String(value)]);
+    });
+    pairs.sort(function(a, b) { return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0); });
+    return JSON.stringify([request.method, address, request.body, request.followRedirects, pairs]);
+}
+function __readoriLookupResponseFixture(request) {
+    if (typeof __readoriResponseFixtures === 'undefined' || !__readoriResponseFixtures) return null;
+    var target = request.written;
+    var resolved = request.url;
+    // An entry under nothing but an address stands in for every request to it; only tests write those.
+    var fixture = __readoriResponseFixtures[__readoriRequestKey(target, request)]
+        || __readoriResponseFixtures[__readoriRequestKey(resolved, request)]
+        || __readoriResponseFixtures[request.raw] || __readoriResponseFixtures[target] || __readoriResponseFixtures[resolved];
     if (!fixture) return null;
     if (typeof fixture !== 'object') fixture = { body: String(fixture || '') };
     return {
@@ -4369,36 +4639,43 @@ function __readoriLookupResponseFixture(url) {
         bodyBase64: fixture.bodyBase64 === undefined || fixture.bodyBase64 === null ? '' : String(fixture.bodyBase64)
     };
 }
-function __readoriFetchResponse(url, method, body, requestHeaders, followRedirects) {
-    var parsed = __readoriParseUrlOptions(url);
-    var options = parsed.options || {};
-    var target = __readoriResolveUrl(parsed.url);
-    var effectiveMethod = String(options.method || method || 'GET').toUpperCase();
-    var effectiveBody = options.body === undefined || options.body === null ? body : options.body;
-    if (effectiveBody && typeof effectiveBody === 'object') {
-        try { effectiveBody = JSON.stringify(effectiveBody); } catch (error) { effectiveBody = String(effectiveBody); }
+// The caller's headers replace those of the source (script_request_headers in Python).
+function __readoriOwnHeaders(values) {
+    var out = {}, source = values || {};
+    for (var name in source) {
+        if (Object.prototype.hasOwnProperty.call(source, name) && typeof source[name] !== 'function') out[name] = source[name];
     }
-    var effectiveHeaders = __readoriMergeHeaders(requestHeaders || {}, options.headers || {});
+    out.__readoriOwnHeaders = '1';
+    return out;
+}
+function __readoriFetchResponse(url, method, body, requestHeaders, followRedirects) {
+    var request = __readoriDescribeRequest(url, method, body, requestHeaders, followRedirects);
+    if (request.webView) __readoriNoteWebView();
+    var target = request.url;
+    var effectiveMethod = request.method;
+    var effectiveBody = request.body;
+    var effectiveHeaders = request.headers;
     if (typeof __readoriRequestLog !== 'undefined'
         && Array.isArray(__readoriRequestLog)) {
         __readoriRequestLog.push({
             url: target,
             method: effectiveMethod,
-            body: String(effectiveBody || ''),
+            body: effectiveBody,
             headers: effectiveHeaders,
-            followRedirects: followRedirects !== false
+            followRedirects: request.followRedirects,
+            key: __readoriRequestKey(target, request)
         });
     }
-    var fixture = __readoriLookupResponseFixture(url) || __readoriLookupResponseFixture(target);
+    var fixture = __readoriLookupResponseFixture(request);
     if (fixture) return __readoriResponseObject(fixture.body, fixture.url, fixture.status, fixture.headers, fixture.cookies, fixture.bodyBase64);
     try {
         if (typeof __readoriHttpResponse === 'function') {
             var document = JSON.parse(__readoriHttpResponse(
                 target,
                 effectiveMethod,
-                String(effectiveBody || ''),
-                JSON.stringify(effectiveHeaders || {}),
-                followRedirects !== false
+                effectiveBody,
+                JSON.stringify(effectiveHeaders),
+                request.followRedirects
             ) || '{}');
             return __readoriResponseObject(
                 document.body,
@@ -4409,7 +4686,7 @@ function __readoriFetchResponse(url, method, body, requestHeaders, followRedirec
             );
         }
         if (effectiveMethod === 'POST' && typeof __readoriAjaxPost === 'function') {
-            var postText = __readoriAjaxPost(target, String(effectiveBody || ''), JSON.stringify(effectiveHeaders || {})) || '';
+            var postText = __readoriAjaxPost(target, effectiveBody, JSON.stringify(effectiveHeaders)) || '';
             return __readoriResponseObject(postText, target, postText ? 200 : 0, {}, {});
         }
         if (typeof __readoriAjax === 'function') {
@@ -4425,7 +4702,8 @@ var java = {
         ? String(ruleUrl)
         : String(baseUrl || ''),
     ajax: function(url) {
-        return __readoriFetchResponse(url, 'GET', '', {}, true).body();
+        var first = Array.isArray(url) ? url[0] : url;  // a list: only its first address is requested
+        return __readoriFetchResponse(first === null || first === undefined ? '' : first, 'GET', '', {}, true).body();
     },
     ajaxAll: function(urls) {
         var list = Array.isArray(urls) ? urls : [];
@@ -4433,27 +4711,32 @@ var java = {
             return __readoriFetchResponse(url, 'GET', '', {}, true);
         }));
     },
-    connect: function(url) {
-        return __readoriFetchResponse(url, 'GET', '', {}, true);
+    connect: function(url, header) {
+        var own = header;
+        if (typeof own === 'string' || own instanceof String) {
+            try { own = JSON.parse(String(own)); } catch (error) { own = null; }
+        }
+        return __readoriFetchResponse(url, 'GET', '', own && typeof own === 'object' ? __readoriOwnHeaders(own) : {}, true);
     },
     head: function(url, requestHeaders) {
-        return __readoriFetchResponse(url, 'HEAD', '', requestHeaders || {}, false);
+        return __readoriFetchResponse(url, 'HEAD', '', __readoriOwnHeaders(requestHeaders), false);
     },
     get: function(key, requestHeaders) {
         var target = String(key || '');
         var hasBinaryFixture = typeof __readoriBinaryFixtures !== 'undefined' && __readoriBinaryFixtures && __readoriBinaryFixtures[target];
         if (arguments.length > 1 || target.indexOf('://') >= 0) {
-            var response = __readoriFetchResponse(target, 'GET', '', requestHeaders || {}, false);
+            var response = __readoriFetchResponse(target, 'GET', '', __readoriOwnHeaders(requestHeaders), false);
             if (hasBinaryFixture) {
                 response.bodyAsBytes = function() { return Base64.decode(__readoriBinaryFixtures[target], 0); };
                 response.getByteArrayString = function() { return String(__readoriBinaryFixtures[target] || ''); };
             } else if (typeof __readoriAjaxBytesBase64 === 'function') {
+                var sentHeaders = JSON.stringify(__readoriOwnHeaders(requestHeaders));
                 response.bodyAsBytes = function() {
-                    try { return Base64.decode(__readoriAjaxBytesBase64(target), 0); } catch (error) {}
+                    try { return Base64.decode(__readoriAjaxBytesBase64(target, sentHeaders), 0); } catch (error) {}
                     return __readoriSignedBytes(__readoriToByteArray(response.body()));
                 };
                 response.getByteArrayString = function() {
-                    try { return __readoriAjaxBytesBase64(target); } catch (error) {}
+                    try { return __readoriAjaxBytesBase64(target, sentHeaders); } catch (error) {}
                     return Base64.getEncoder().encodeToString(__readoriToByteArray(response.body()));
                 };
             }
@@ -4555,11 +4838,13 @@ var java = {
         return '';
     },
     webView: function(first, second, script) {
+        __readoriNoteWebView();
         var target = arguments.length > 1 && second ? second : first;
         return __readoriFetchResponse(target, 'GET', '', {}, true).body();
     },
     webview: function(first, second, script) { return java.webView(first, second, script); },
     webViewGetSource: function(html, url, script, sourceRegex) {
+        __readoriNoteWebView();
         var target = String(url || baseUrl || '');
         var fixture = __readoriWebViewFixture(target);
         var page = String(html || fixture.body || '');
@@ -4573,6 +4858,7 @@ var java = {
         return '';
     },
     webViewGetOverrideUrl: function(html, url, script, overrideUrlRegex) {
+        __readoriNoteWebView();
         var fixture = __readoriWebViewFixture(String(url || baseUrl || ''));
         var urls = Array.isArray(fixture.overrideUrls) ? fixture.overrideUrls : [];
         for (var i = 0; i < urls.length; i++) {
@@ -4676,19 +4962,17 @@ var java = {
             arguments.length > 1 ? String(explicitBase || '') : ''
         );
     },
-    // R158 (1.1.2 `set_content_keeps_result_binding`): Legado AnalyzeRule.setContent (:84-96) replaces only `content`; the `result` / `src` Rhino
-    // bindings are built per evalJS (:774-788) and stay as they were. 1.1.1 App (JSEngine setContent_raw) overwrote `result` and `src`.
+    // R158: Legado AnalyzeRule.setContent (:84-96) replaces only `content`; the `result` / `src` Rhino
+    // bindings are built per evalJS (:774-788) and stay as they were.
     setContent: function(content) {
-        if (!(typeof __readoriSetContentKeepsResult !== 'undefined' && __readoriSetContentKeepsResult)) result = content;
         __readoriContent = content;
     },
     getElement: function(selector, html) {
         var sourceHtml = arguments.length > 1 ? String(html || '') : String(__readoriCurrentContent() || '');
-        // R158 (G6, 1.1.2 `js_get_element_json_whole_value`): Legado AnalyzeRule.getElement (:331-358) in JSON mode answers `getObject(rule)` - the matched VALUE (a string
+        // R158 (G6): Legado AnalyzeRule.getElement (:331-358) in JSON mode answers `getObject(rule)` - the matched VALUE (a string
         // or the object), not a Jsoup element row (the App evaluates the rule with resolveElementsRule(...).first, JSEngine getElement).
         // The WHOLE value (`$.data.list` is the whole array, an indefinite path the array of all hits - JSONPathEngine.selectWholeValueJSON).
-        if (typeof __readoriGetElementJsonWhole !== 'undefined' && __readoriGetElementJsonWhole
-            && /^\s*(\$[.\[]|@json:)/i.test(String(selector || '')) && /^\s*[\[{]/.test(sourceHtml) && typeof __readoriEvaluateWholeJson === 'function') {
+        if (/^\s*(\$[.\[]|@json:)/i.test(String(selector || '')) && /^\s*[\[{]/.test(sourceHtml) && typeof __readoriEvaluateWholeJson === 'function') {
             var wholeText = '';
             try { wholeText = __readoriEvaluateWholeJson(String(selector || ''), sourceHtml) || ''; } catch (error) { wholeText = ''; }
             if (!wholeText) return '';
@@ -4696,27 +4980,32 @@ var java = {
         }
         var rows = _readoriJsoupRowsByLegadoRule(sourceHtml, String(selector || ''));
         if (rows === null) rows = _readoriJsoupRows(sourceHtml, String(selector || ''));
-        // R156 (tocContent G, App profile 1.1.2): Legado AnalyzeRule.getElement (:332-358) returns the whole Elements list in
+        // R156 (tocContent G): Legado AnalyzeRule.getElement (:332-358) returns the whole Elements list in
         // Default / XPath mode; only Json mode answers a single object.
-        if (typeof __readoriGetElementReturnsList !== 'undefined' && __readoriGetElementReturnsList
-            && !/^\s*(\$[.\[]|@json:)/i.test(String(selector || '')) && !/^\s*[\[{]/.test(sourceHtml)) {
+        if (!/^\s*(\$[.\[]|@json:)/i.test(String(selector || '')) && !/^\s*[\[{]/.test(sourceHtml)) {
             return _readoriJsoupElements(rows, null);
         }
         return rows.length ? _readoriJsoupElement(rows[0], null) : _readoriJsoupElement({}, null);
     },
     getElements: function(selector, html) {
         var sourceHtml = arguments.length > 1 ? String(html || '') : String(__readoriCurrentContent() || '');
-        // R157 (js baidu, 1.1.2): in JSON mode Legado AnalyzeRule.getElements (AnalyzeByJSonPath.getList) returns the matched
+        // R157 (js baidu): in JSON mode Legado AnalyzeRule.getElements (AnalyzeByJSonPath.getList) returns the matched
         // objects, not their JSON text, so `list[i].title` works.
         // Mode as in SourceRule.init: `$.` / `$[` / `@json:` is JSON; so is any bare rule on JSON content; an explicit `@CSS:`, `@@`,
         // `@XPath:` or `/`-prefixed rule never is.
         var __ruleText = String(selector || '');
         var __explicitNonJson = /^\s*(@css:|@@|@xpath:|\/)/i.test(__ruleText);
         var __jsonMode = /^\s*(\$[.\[]|@json:)/i.test(__ruleText) || (!__explicitNonJson && /^\s*[\[{]/.test(sourceHtml));
-        if (typeof __readoriGetElementsJsonObjects !== 'undefined' && __readoriGetElementsJsonObjects
-            && __jsonMode && typeof __readoriEvaluateList === 'function') {
+        if (__jsonMode && typeof __readoriEvaluateList === 'function') {
             var jsonRows = [];
             try { jsonRows = JSON.parse(__readoriEvaluateList(String(selector || ''), sourceHtml) || '[]') || []; } catch (error) { jsonRows = []; }
+            // R334: a definite path that hits an array answers its elements (AnalyzeByJSonPath.getList).
+            if (jsonRows.length === 1
+                && !/\*|\.\.|\?\(|,/.test(__ruleText)) {
+                var onlyRow = jsonRows[0];
+                if (typeof onlyRow === 'string' && /^\s*\[/.test(onlyRow)) { try { onlyRow = JSON.parse(onlyRow); } catch (error) {} }
+                if (Array.isArray(onlyRow)) jsonRows = onlyRow;
+            }
             return __readoriListArray(jsonRows.map(function(value) {
                 if (typeof value === 'string' && /^\s*[\[{]/.test(value)) { try { return JSON.parse(value); } catch (error) {} }
                 return value;
@@ -4739,10 +5028,9 @@ var java = {
             if (typeof __readoriEvaluateString === 'function') {
                 // R157 (searchExplore G2): `java.getString(rule, true|false)` is AnalyzeRule.getString(ruleStr, unescape: Boolean)
                 // (AnalyzeRule.kt:256); the boolean is NOT the content (it used to be stringified into "true" and evaluated as the page).
-                // 1.1.1 App (`get_string_unescape_flag` off): the boolean is not the content but is ignored, it always unescapes.
                 var unescapeFlag = true, hasContent = arguments.length > 1;
                 if (typeof html === 'boolean') {
-                    if (typeof __readoriGetStringUnescapeFlag !== 'undefined' && __readoriGetStringUnescapeFlag) unescapeFlag = html;
+                    unescapeFlag = html;
                     hasContent = false;
                 }
                 var sourceHtml = hasContent ? String(html || '') : String(__readoriCurrentContent() || '');
@@ -5050,12 +5338,11 @@ var java = {
                         chunks.push(fn(cryptoOptions(key), source.subarray(offset, offset + sourceBlockSize)));
                     }
                 } catch (padError) {
-                    // R158 A (1.1.2 `rsa_bare_public_decrypt_no_padding`; bookld): Legado JsEncodeUtils.kt:77 hands the bare transformation "RSA" to hutool
+                    // R158 A (bookld): Legado JsEncodeUtils.kt:77 hands the bare transformation "RSA" to hutool
                     // AsymmetricCrypto -> Cipher.getInstance("RSA") (no explicit padding: raw RSA on Android, the leading zero bytes of every block are
                     // dropped). Data encrypted by the server WITHOUT padding fails the PKCS1 type-1 check. Only a public-key decrypt with no `/` in the
                     // transformation whose PKCS1 pass FAILED is redone as NoPadding over the whole input (App rawRSAPublicDecryptDroppingLeadingZeros).
-                    if (typeof __readoriRsaBareNoPadding === 'undefined' || !__readoriRsaBareNoPadding
-                        || encrypting || !usePublic || algorithm.indexOf('/') >= 0) throw padError;
+                    if (encrypting || !usePublic || algorithm.indexOf('/') >= 0) throw padError;
                     pkcs1Failed = true;
                 }
                 if (pkcs1Failed) {
@@ -5379,7 +5666,7 @@ var java = {
             __readoriStringToBytes(iv, 'utf-8')
         ).encryptBase64(data);
     },
-    getResponse: function(url, requestHeaders) { return __readoriFetchResponse(url, 'GET', '', requestHeaders || {}, false); },
+    getResponse: function(url, requestHeaders) { return __readoriFetchResponse(url, 'GET', '', __readoriOwnHeaders(requestHeaders), false); },
     getStrResponse: function(jsStr, sourceRegex, useWebView) {
         return __readoriFetchResponse(
             (typeof ruleUrl !== 'undefined' && String(ruleUrl || '').trim())
@@ -5395,14 +5682,14 @@ var java = {
     },
     initUrl: function() { return ''; },
     getByteResponse: function(url) { return ''; },
-    post: function(url, body, requestHeaders) { return __readoriFetchResponse(url, 'POST', body || '', requestHeaders || {}, false); },
-    postBody: function(url, body, requestHeaders) { return __readoriFetchResponse(url, 'POST', body || '', requestHeaders || {}, false).body(); },
+    post: function(url, body, requestHeaders) { return __readoriFetchResponse(url, 'POST', body || '', __readoriOwnHeaders(requestHeaders), false); },
+    postBody: function(url, body, requestHeaders) { return __readoriFetchResponse(url, 'POST', body || '', __readoriOwnHeaders(requestHeaders), false).body(); },
     getCookie: function(url, key) {
         if (arguments.length > 1 && key) return __readoriCookieValue(url, key);
         return __readoriCookieHeader(url);
     },
-    getWebViewUA: function() { return 'Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 Chrome/102.0.0.0 Mobile Safari/537.36'; },
-    getUserAgent: function() { return 'Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 Chrome/102.0.0.0 Mobile Safari/537.36'; },
+    getWebViewUA: function() { return '__READORI_WEB_VIEW_UA__'; },
+    getUserAgent: function() { return '__READORI_WEB_VIEW_UA__'; },
     refreshExplore: function() { return ''; },
     refreshJSLib: function() { return ''; },
     refreshTocUrl: function() { return ''; },
@@ -5548,7 +5835,7 @@ __readoriOkHttpClient.prototype.newCall = function(request) {
                     String(request && request.urlValue || ''),
                     String(request && request.methodValue || 'GET'),
                     __readoriRequestBodyText(request && request.bodyValue),
-                    request && request.headerValues || {},
+                    __readoriOwnHeaders(request && request.headerValues),
                     client.followRedirectsValue
                 ),
                 request
@@ -5663,16 +5950,18 @@ function __readoriJsoupConnection(url) {
                 state.url,
                 state.method,
                 state.body,
-                state.headers,
+                __readoriOwnHeaders(state.headers),
                 state.followRedirects
             );
             // R157 (js baidu): Jsoup Response.bodyAsBytes() is the raw payload (binary / encrypted bodies), not the decoded text
             // re-encoded. A recorded fixture already carries its bytes (bodyBase64); otherwise a plain GET is re-read as bytes.
             if (state.method === 'GET' && !state.body && typeof __readoriAjaxBytesBase64 === 'function'
-                && !(typeof __readoriLookupResponseFixture === 'function' && __readoriLookupResponseFixture(state.url))) {
+                && !__readoriLookupResponseFixture(__readoriDescribeRequest(
+                    state.url, state.method, state.body, __readoriOwnHeaders(state.headers), state.followRedirects))) {
                 var rawTarget = state.url;
+                var rawHeaders = JSON.stringify(__readoriOwnHeaders(state.headers));
                 response.bodyAsBytes = function() {
-                    try { return Base64.decode(__readoriAjaxBytesBase64(rawTarget), 0); } catch (error) {}
+                    try { return Base64.decode(__readoriAjaxBytesBase64(rawTarget, rawHeaders), 0); } catch (error) {}
                     return __readoriSignedBytes(__readoriToByteArray(response.body()));
                 };
             }
@@ -5777,7 +6066,7 @@ var source = {
         var hasUA = Object.keys(headers || {}).some(function(key) {
             return String(key).toLowerCase() === 'user-agent';
         });
-        if (!hasUA) base['User-Agent'] = java.getUserAgent();
+        if (!hasUA) base['User-Agent'] = '__READORI_DEFAULT_UA__';
         if (includeLogin) return __readoriMergeMapObjects(base, source.getLoginHeaderMap());
         return base;
     },
@@ -6210,9 +6499,6 @@ function _readoriJsoupHasClass(row, name) {
     if (!wanted) return false;
     return String(row['class'] || '').toLowerCase().split(/\s+/).indexOf(wanted) >= 0;
 }
-function _readoriJsoupExtrasEnabled() {
-    return typeof __readoriJsoupExtras !== 'undefined' && !!__readoriJsoupExtras;
-}
 function _readoriJsoupElement(row, parent) {
     row = row || {};
     var elementHtml = row.outerHtml || row.html || row.text || '';
@@ -6243,20 +6529,21 @@ function _readoriJsoupElement(row, parent) {
         },
         toString: function(){ return this._html || row.outerHtml || row.html || row.text || ''; }
     };
-    // R159 (xs8, 1.1.2 `js_list_helpers_non_enumerable`): the parent link is bookkeeping, not data. Enumerable, JSON.stringify of a 98-element list
+    // R159 (sample-aa): the parent link is bookkeeping, not data. Enumerable, JSON.stringify of a 98-element list
     // repeated the whole parent list for every element (over the 2 s / 32 MB QuickJS limits, so the value came back as ""); Rhino's Element has no
-    // such property either. 1.1.1 keeps it enumerable (`__readoriHide` only hides under the 1.1.2 flag, so a 1.1.1 `java.getElement` JSON is unchanged).
+    // such property either.
     __readoriHide(element, '_parent', parent || null);
-    if (_readoriJsoupExtrasEnabled()) {
-        // R157 (js G1, 1.1.2): Rhino exposes the full Java Element API.
-        element.hasClass = function(name) { return _readoriJsoupHasClass(row, name); };
-        element.parents = function() { return _readoriJsoupParents(this); };
-    }
+    // R157 (js G1): Rhino exposes the full Java Element API.
+    element.hasClass = function(name) { return _readoriJsoupHasClass(row, name); };
+    element.parents = function() { return _readoriJsoupParents(this); };
     return element;
 }
 function _readoriJsoupElements(rows, parent) {
     rows = rows || [];
-    var out = rows.map(function(row){ return _readoriJsoupElement(row, parent); });
+    var out = rows.map(function(row){
+        // R334: eq() passes elements that are already wrapped; wrapping them again lost their HTML (JSEngine.swift keeps them too).
+        return (row && typeof row.text === 'function' && typeof row.attr === 'function') ? row : _readoriJsoupElement(row, parent);
+    });
     var rawRows = rows;
     __readoriHide(out, '_sourceHtml', out.map(function(e){ return e.toString(); }).join(''));
     __readoriHide(out, '_parent', parent || null);
@@ -6281,8 +6568,8 @@ function _readoriJsoupElements(rows, parent) {
         return _readoriJsoupElements(_readoriJsoupRows(this.toString(), selector), this);
     });
     __readoriHide(out, 'remove', function(index){
-        if (arguments.length && typeof index === 'number' && typeof __readoriElementsRemoveByIndex !== 'undefined' && __readoriElementsRemoveByIndex) {
-            // R159 (xs8, 1.1.2 `js_elements_remove_by_index`): Rhino picks java.util.List.remove(int) for a numeric argument: the element at that
+        if (arguments.length && typeof index === 'number') {
+            // R159 (sample-aa): Rhino picks java.util.List.remove(int) for a numeric argument: the element at that
             // index leaves the LIST (the DOM is untouched) and is returned. `remove()` without arguments stays Elements.remove().
             if (index < 0 || index >= this.length) throw new Error('java.lang.IndexOutOfBoundsException: Index: ' + index + ', Size: ' + this.length);
             var removed = this.splice(index, 1)[0];
@@ -6295,53 +6582,49 @@ function _readoriJsoupElements(rows, parent) {
         this.length = 0;
         return this;
     });
-    if (typeof __readoriElementsRemoveByIndex !== 'undefined' && __readoriElementsRemoveByIndex) {
-        // R159 (xs8, 1.1.2 `js_elements_remove_by_index`): java.util.List.subList(from, to) is a view; `.clear()` removes that range from this list
-        // (`lr.subList(0, 3).clear()`). Indexes are clamped like the App shim (JSEngine `out.subList`).
-        __readoriHide(out, 'subList', function(from, to){
-            var owner = this;
-            var start = Math.max(0, Math.min(Number(from) || 0, owner.length));
-            var end = Math.max(start, Math.min(to === undefined ? owner.length : (Number(to) || 0), owner.length));
-            var view = Array.prototype.slice.call(owner, start, end);
-            __readoriHide(view, 'toArray', function(){ return this; });
-            __readoriHide(view, 'clear', function(){
-                owner.splice(start, end - start);
-                owner._sourceHtml = '';
-                this.length = 0;
-            });
-            return view;
+    // R159 (sample-aa): java.util.List.subList(from, to) is a view; `.clear()` removes that range from this list
+    // (`lr.subList(0, 3).clear()`). Indexes are clamped like the App shim (JSEngine `out.subList`).
+    __readoriHide(out, 'subList', function(from, to){
+        var owner = this;
+        var start = Math.max(0, Math.min(Number(from) || 0, owner.length));
+        var end = Math.max(start, Math.min(to === undefined ? owner.length : (Number(to) || 0), owner.length));
+        var view = Array.prototype.slice.call(owner, start, end);
+        __readoriHide(view, 'toArray', function(){ return this; });
+        __readoriHide(view, 'clear', function(){
+            owner.splice(start, end - start);
+            owner._sourceHtml = '';
+            this.length = 0;
         });
-    }
+        return view;
+    });
     __readoriHide(out, 'toString', function(){
         if (typeof this._sourceHtml === 'string' && this._sourceHtml.length > 0) return this._sourceHtml;
         return Array.prototype.map.call(this, function(e){ return e.toString(); }).join('');
     });
-    if (_readoriJsoupExtrasEnabled()) {
-        // R157 (js G1, 1.1.2): Elements.first() / last() (null when empty), hasClass (any element), parents() (union of the
-        // ancestors, nearest first) and java.util.List.contains (an element equals another with the same outer HTML).
-        __readoriHide(out, 'first', function(){ return this.length ? this[0] : null; });
-        __readoriHide(out, 'last', function(){ return this.length ? this[this.length - 1] : null; });
-        __readoriHide(out, 'hasClass', function(name){
-            for (var i = 0; i < rawRows.length; i++) { if (_readoriJsoupHasClass(rawRows[i], name)) return true; }
-            return false;
-        });
-        __readoriHide(out, 'parents', function(){
-            var seen = {}, rows = [];
-            for (var i = 0; i < this.length; i++) {
-                var ancestors = this[i].parents ? this[i].parents() : [];
-                for (var j = 0; j < ancestors.length; j++) {
-                    var key = String(ancestors[j].toString());
-                    if (!seen[key]) { seen[key] = true; rows.push({ outerHtml: key }); }
-                }
+    // R157 (js G1): Elements.first() / last() (null when empty), hasClass (any element), parents() (union of the
+    // ancestors, nearest first) and java.util.List.contains (an element equals another with the same outer HTML).
+    __readoriHide(out, 'first', function(){ return this.length ? this[0] : null; });
+    __readoriHide(out, 'last', function(){ return this.length ? this[this.length - 1] : null; });
+    __readoriHide(out, 'hasClass', function(name){
+        for (var i = 0; i < rawRows.length; i++) { if (_readoriJsoupHasClass(rawRows[i], name)) return true; }
+        return false;
+    });
+    __readoriHide(out, 'parents', function(){
+        var seen = {}, rows = [];
+        for (var i = 0; i < this.length; i++) {
+            var ancestors = this[i].parents ? this[i].parents() : [];
+            for (var j = 0; j < ancestors.length; j++) {
+                var key = String(ancestors[j].toString());
+                if (!seen[key]) { seen[key] = true; rows.push({ outerHtml: key }); }
             }
-            return _readoriJsoupElements(rows, null);
-        });
-        __readoriHide(out, 'contains', function(target){
-            var wanted = target === null || target === undefined ? '' : String(target.toString());
-            for (var i = 0; i < this.length; i++) { if (String(this[i].toString()) === wanted) return true; }
-            return false;
-        });
-    }
+        }
+        return _readoriJsoupElements(rows, null);
+    });
+    __readoriHide(out, 'contains', function(target){
+        var wanted = target === null || target === undefined ? '' : String(target.toString());
+        for (var i = 0; i < this.length; i++) { if (String(this[i].toString()) === wanted) return true; }
+        return false;
+    });
     return out;
 }
 function _readoriJsoupDocument(html) {
@@ -6366,16 +6649,14 @@ function _readoriJsoupDocument(html) {
 org.jsoup.Jsoup.parse = function(html) {
     return _readoriJsoupDocument(html);
 };
-// R157 REV: `org.jsoup.Jsoup.connect` exists in the App since before 1.1.1, so it is on both profiles.
+// R157 REV: `org.jsoup.Jsoup.connect` exists in the App too.
 org.jsoup.Jsoup.connect = __readoriJsoupConnection;
-if (_readoriJsoupExtrasEnabled()) {
-    // R157 (js G1, 1.1.2): Rhino resolves `org.jsoup.*` and `Packages.org.jsoup.*` to the same Java package tree.
-    org.jsoup.Connection = Packages.org.jsoup.Connection;
-    org.jsoup.nodes = org.jsoup.nodes || { Document: function Document() {}, Element: function Element() {}, Elements: function Elements() {} };
-    Packages.org.jsoup.nodes = org.jsoup.nodes;
-    Packages.org.jsoup.Jsoup.parse = org.jsoup.Jsoup.parse;
-}
-// R157 REV (1.1.2 list rules): the `result` a JS segment after the first segment of a list rule receives - an array of the current
+// R157 (js G1): Rhino resolves `org.jsoup.*` and `Packages.org.jsoup.*` to the same Java package tree.
+org.jsoup.Connection = Packages.org.jsoup.Connection;
+org.jsoup.nodes = org.jsoup.nodes || { Document: function Document() {}, Element: function Element() {}, Elements: function Elements() {} };
+Packages.org.jsoup.nodes = org.jsoup.nodes;
+Packages.org.jsoup.Jsoup.parse = org.jsoup.Jsoup.parse;
+// R157 REV (list rules): the `result` a JS segment after the first segment of a list rule receives - an array of the current
 // items with the helpers the App gives it (toString / first / last / text / attr / select; text() joins the items' text).
 function __readoriListResult(items, raws, jsonMode) {
     // JSON mode (E1 final; the page content is JSON, so an empty list prints `[]`): the list's toString is `[` + the items' JSON joined by `,` + `]` and every parsed object's toString is its
@@ -6452,6 +6733,21 @@ function __readoriListTailFinish(out) {
     var text = String(out);
     return text === '' ? EMPTY : '__readoriTail:str:' + text;
 }
+// R340: `result` of a script that follows a selector in an address list rule (nextTocUrl / nextContentUrl / downloadUrls, Legado getStringList): the
+// list itself. `match` / `split` / `replace` … work on its lines (Legado has no such methods; sources in use call them); `indexOf` / `includes` /
+// `slice` keep their list meaning. App `__readoriMakeStringList`.
+function __readoriStringList(items) {
+    var out = __readoriListArray(items.map(function(item) { return String(item); }));
+    __readoriHide(out, 'toString', function() { return this.join('\n'); });
+    ['match', 'matchAll', 'replace', 'replaceAll', 'search', 'split', 'trim', 'substring', 'substr', 'startsWith', 'endsWith',
+     'charAt', 'charCodeAt', 'toLowerCase', 'toUpperCase'].forEach(function(name) {
+        __readoriHide(out, name, function() { var text = this.join('\n'); return text[name].apply(text, arguments); });
+    });
+    return out;
+}
+function __readoriPlainObjectText(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) && String(value) === '[object Object]' ? JSON.stringify(value) : value;
+}
 function __readoriListTailRun(code) {
     try { return (0, eval)(code); }
     catch (error) {
@@ -6459,8 +6755,8 @@ function __readoriListTailRun(code) {
         throw error;
     }
 }
-// R157 (js tadu isVip `result.select('i').hasClass('vip')`): in Legado `result` of a list-item rule is a Jsoup Element; the App
-// (JSEngine.swift `String.prototype.select` / `text` / `attr` / `html` / `outerHtml` / `ownText`, 1.1.1 too) gives the HTML string
+// R157 (js sample-z isVip `result.select('i').hasClass('vip')`): in Legado `result` of a list-item rule is a Jsoup Element; the App
+// (JSEngine.swift `String.prototype.select` / `text` / `attr` / `html` / `outerHtml` / `ownText`) gives the HTML string
 // the same methods. Non-enumerable so `for..in` over a string is unchanged.
 (function() {
     function defineStringMethod(name, fn) {
@@ -6488,7 +6784,7 @@ function __readoriListTailRun(code) {
 // non-null only in TOC item fields and content.
 if (typeof __readoriBookIsNull !== 'undefined' && __readoriBookIsNull) { book = null; }
 if (typeof chapterActive !== 'undefined' && !chapterActive) { chapter = null; }
-// R157 (js mingzw): Legado AnalyzeRule.evalJS binds `title = chapter?.title` (AnalyzeRule.kt:784); the App binds it in chapter
+// R157 (js sample-w): Legado AnalyzeRule.evalJS binds `title = chapter?.title` (AnalyzeRule.kt:784); the App binds it in chapter
 // contexts (JSEngine.swift:2395-2405). A configurable global property, so a script's own `let title` / `var title` still works.
 try {
     if (typeof chapterActive !== 'undefined' && chapterActive && typeof globalThis.title === 'undefined') {
@@ -6503,7 +6799,8 @@ try {
             "log: function(msg) { __readoriDebugLogPush(msg); return msg; },",
             1,
         ) + _DEBUG_LOG_JS
-    return java_api_js
+    return (java_api_js.replace("__READORI_WEB_VIEW_UA__", app_profiles.APP_WEB_VIEW_USER_AGENT)
+            .replace("__READORI_DEFAULT_UA__", app_profiles.APP_DEFAULT_USER_AGENT))
 
 
 DEBUG_LOG_LIMIT = 500
@@ -6572,7 +6869,7 @@ function __readoriHardenHostRealm() {
 }
 __readoriHardenHostRealm();
 
-// R143: App globals (btoa/atob/md5/sha256, UTF-8 semantics) and the native bridges behind the App's CryptoJS
+// R143: App globals (btoa/atob on binary strings, md5/sha256 of UTF-8) and the native bridges behind the App's CryptoJS
 // (hex in, hex out, failures come back as "!" + reason). Single DES runs as 3DES with K||K||K because OpenSSL 3's
 // default provider has no single DES.
 function __readoriAppNatives() {
@@ -6581,15 +6878,17 @@ function __readoriAppNatives() {
   const hexBytes = (value) => (typeof value === 'string' && /^(?:[0-9a-fA-F]{2})*$/.test(value)) ? Buffer.from(value, 'hex') : null;
   const textOf = (value) => (value === undefined || value === null) ? '' : String(value);
   return {
-    btoa(value) { return Buffer.from(textOf(value), 'utf8').toString('base64'); },
+    // R334: web semantics on binary strings.
+    btoa(value) {
+      const text = textOf(value);
+      return Buffer.from(text, /^[\x00-\xff]*$/.test(text) ? 'latin1' : 'utf8').toString('base64');
+    },
     atob(value) {
       const raw = textOf(value);
-      if (!/^(?:[A-Za-z0-9+\/]{4})*(?:[A-Za-z0-9+\/]{2}==|[A-Za-z0-9+\/]{3}=)?$/.test(raw)) return raw;
-      try {
-        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.from(raw, 'base64'));
-      } catch (error) {
-        return raw;
-      }
+      let compact = raw.replace(/\s+/g, '');
+      while (compact.length % 4 > 1) compact += '=';
+      return /^(?:[A-Za-z0-9+\/]{4})*(?:[A-Za-z0-9+\/]{2}==|[A-Za-z0-9+\/]{3}=)?$/.test(compact)
+        ? Buffer.from(compact, 'base64').toString('latin1') : raw;
     },
     md5(value) { return crypto.createHash('md5').update(Buffer.from(textOf(value), 'utf8')).digest('hex'); },
     sha256(value) { return crypto.createHash('sha256').update(Buffer.from(textOf(value), 'utf8')).digest('hex'); },
@@ -7112,12 +7411,6 @@ function __readoriAppNatives() {
   // R143 (S1 = A): blocked interactions are reported back to Python in the result JSON.
   const suppressedInteractions = [];
   context.__readoriAllowsUserInteraction = data.allowsUserInteraction !== false;
-  context.__readoriGetElementReturnsList = data.getElementReturnsList === true;
-  context.__readoriJsoupExtras = data.jsoupExtras === true;
-  context.__readoriListNonEnumerable = data.listNonEnumerable === true;
-  context.__readoriGetStringUnescapeFlag = data.getStringUnescapeFlag === true;
-  context.__readoriGetElementsJsonObjects = data.getElementsJsonObjects === true;
-  Object.assign(context, data.r158Flags || {});
   context.__readoriRecordSuppressedInteraction = function(kind) {
     const name = String(kind);
     if (!suppressedInteractions.includes(name)) suppressedInteractions.push(name);
@@ -7137,7 +7430,7 @@ function __readoriAppNatives() {
       })();
     `, context, { timeout: 700 });
   } catch (error) {}
-  // R157 (js G3 goway): the replay loop re-runs the script after each materialized request; a moving clock changes every
+  // R157 (js G3 sample-ae): the replay loop re-runs the script after each materialized request; a moving clock changes every
   // time-stamped / HMAC-signed request URL, so the fixtures of the previous pass are never hit again. Freeze Date for the
   // whole replay (Legado runs the script once, live, so there is a single clock reading there).
   if (data.frozenNowMs) {
@@ -7169,8 +7462,8 @@ function __readoriAppNatives() {
   try {
     vm.runInContext(data.javaApi || '', context, { timeout: 700, filename: 'readori-api.js' });
   } catch (error) {}
-  // R143: the App installs CryptoJS right after the java prelude and before jsLib (1.1.1: the fake global;
-  // 1.1.2: the crypto-js 4.1 builtin only when the text references it and does not define it itself).
+  // R143: the App installs CryptoJS right after the java prelude and before jsLib (the crypto-js 4.1 builtin,
+  // only when the text references it and does not define it itself).
   const appJs = data.appJs || {};
   const appJsSources = data.appJsSources || {};
   function __readoriInstallAppJs(source, filename) {
@@ -7179,8 +7472,7 @@ function __readoriAppNatives() {
       vm.runInContext(source, context, { timeout: 700, filename });
     } catch (error) {}
   }
-  if (appJs.legacyCryptoJS) __readoriInstallAppJs(appJsSources.legacy, 'readori-app-cryptojs-111.js');
-  if (appJs.cryptoJSBeforeJsLib) __readoriInstallAppJs(appJsSources.builtin, 'readori-app-cryptojs-112.js');
+  if (appJs.cryptoJSBeforeJsLib) __readoriInstallAppJs(appJsSources.builtin, 'readori-app-cryptojs.js');
   // Source scripts see Readori's Buffer shim semantics: Buffer.from/concat called
   // directly from source (or jsLib) code return a signed Java byte array whose
   // toString() decodes UTF-8. The polyfill itself keeps the native Buffer.
@@ -7255,15 +7547,18 @@ function __readoriAppNatives() {
       vm.runInContext(data.jsLib, context, { timeout: 700, filename: 'readori-jslib.js' });
     }
   } catch (error) {}
-  if (appJs.cryptoJSBeforeCode) __readoriInstallAppJs(appJsSources.builtin, 'readori-app-cryptojs-112.js');
+  if (appJs.cryptoJSBeforeCode) __readoriInstallAppJs(appJsSources.builtin, 'readori-app-cryptojs.js');
   let value;
   let scriptError = '';
+  let cutShort = false;
   let scriptThrew = false;
   function __readoriErrorText(error) {
     let text = 'unknown';
     try { text = String(error); } catch (ignored) {}
     // vm timeouts are engine limits, not Legado ScriptExceptions.
-    return /Script execution timed out/i.test(text) ? '' : text;
+    if (!/Script execution timed out/i.test(text)) return text;
+    cutShort = true;
+    return '';
   }
   function __readoriIsTopLevelReturn(text) {
     return /illegal return statement|return statements are only valid inside functions|return not in a function/i.test(text || '');
@@ -7280,7 +7575,7 @@ function __readoriAppNatives() {
     scriptThrew = !__readoriIsTopLevelReturn(directText);
     try {
       if (/has already been declared/i.test(directText || '')) {
-        // R158 (D1, gongzicp): jsLib `let d;` + rule script `var d` - Rhino and the App (function-scoped direct eval) accept it.
+        // R158 (D1, sample-q): jsLib `let d;` + rule script `var d` - Rhino and the App (function-scoped direct eval) accept it.
         scriptError = '';
         scriptThrew = false;
         value = vm.runInContext('(function(){ return eval(' + JSON.stringify(data.code || '') + '); })()', context, { timeout: 1200, filename: 'readori-source.js' });
@@ -7296,10 +7591,6 @@ function __readoriAppNatives() {
       value = context.result !== initialResult ? context.result : '';
     }
   }
-  if (value === '' && !scriptThrew && data.tailControlFlow === true && context.__readoriEmptyCompletionKeepsEmpty !== true) {
-    // R158d: 1.1.1 App - an empty completion value falls back to the global `result` like an undefined one (JSEngine.evaluate `result.isEmpty`).
-    value = context.result;
-  }
   if (value === undefined || value === null || String(value) === 'undefined') {
     // R158 (B): an unchanged `result` is the script value only where the ES5 completion value explains it (a control-flow tail,
     // `data.tailControlFlow`, computed by `_js_tail_is_control_flow`); the guarded fallback of a script that threw stays.
@@ -7309,6 +7600,8 @@ function __readoriAppNatives() {
   try {
     if (Object.prototype.toString.call(value) === '[object String]') {
       text = String(value);
+    } else if (data.finalValue === true && value && typeof value === 'object' && !Array.isArray(value) && String(value) === '[object Object]') {
+      text = '[object Object]';
     } else if (Array.isArray(value) || (value && typeof value === 'object')) {
       text = JSON.stringify(value);
     } else {
@@ -7321,6 +7614,7 @@ function __readoriAppNatives() {
     __hostStdout.write(JSON.stringify({
       value: text,
       scriptError: scriptError,
+      cutShort: cutShort,
       variables: context.variables || {},
       requests: Array.isArray(context.__readoriRequestLog) ? context.__readoriRequestLog : [],
       interactions: suppressedInteractions,
@@ -7336,10 +7630,8 @@ function __readoriAppNatives() {
 def app_cryptojs_sources(plan: dict[str, bool]) -> dict[str, str]:
     """The App JS texts a setup plan needs (kept out of the Node payload when unused: 22 KB)."""
     sources: dict[str, str] = {}
-    if plan.get("legacyCryptoJS"):
-        sources["legacy"] = app_profiles.APP_111_CRYPTOJS_POLYFILL
     if plan.get("cryptoJSBeforeJsLib") or plan.get("cryptoJSBeforeCode"):
-        sources["builtin"] = app_profiles.APP_112_CRYPTOJS_BUILTIN
+        sources["builtin"] = app_profiles.APP_CRYPTOJS_BUILTIN
     return sources
 
 
@@ -7347,24 +7639,8 @@ def _js_text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _r158_js_flags() -> dict[str, bool]:
-    """R158 / R159 profile flags the JS prelude reads (QuickJS: ctx.set; node: payload `r158Flags` copied onto the context)."""
-    profile = app_profiles.current_app_profile()
-    return {
-        "__readoriHutoolBase64": bool(profile.js_hutool_base64_shim),
-        "__readoriStrResponseShim": bool(profile.js_str_response_shim),
-        "__readoriJsonResultGet": bool(profile.js_json_object_result_get),
-        "__readoriSetContentKeepsResult": bool(profile.set_content_keeps_result_binding),
-        "__readoriRsaBareNoPadding": bool(profile.rsa_bare_public_decrypt_no_padding),
-        "__readoriGetElementJsonWhole": bool(profile.js_get_element_json_whole_value),
-        "__readoriEmptyCompletionKeepsEmpty": bool(profile.js_empty_completion_keeps_empty),
-        "__readoriElementsRemoveByIndex": bool(profile.js_elements_remove_by_index),
-        "__readoriJavaLengthHelper": bool(profile.js_string_length_method),
-    }
-
-
 def install_quickjs_app_globals(ctx: Any, runtime: RuleRuntime) -> None:
-    """App globals (btoa/atob/md5/sha256, UTF-8 semantics), the CryptoJS native bridges and the interaction gate.
+    """App globals (btoa/atob on binary strings, md5/sha256 of UTF-8), the CryptoJS native bridges and the interaction gate.
 
     python-quickjs refuses callbacks into Python while a time limit is set, and make_quickjs_context always sets one,
     so everything here is plain JS (QUICKJS_APP_NATIVES_JS). Blocked interactions are collected on the JS side and
@@ -7376,15 +7652,6 @@ def install_quickjs_app_globals(ctx: Any, runtime: RuleRuntime) -> None:
         pass
     try:
         ctx.set("__readoriAllowsUserInteraction", bool(getattr(runtime, "allows_user_interaction", True)))
-        ctx.set("__readoriGetElementReturnsList", bool(app_profiles.current_app_profile().get_element_returns_list))
-        # R157 (1.1.2): Jsoup shim extras, non-enumerable list helpers, `java.getElements` JSON objects.
-        ctx.set("__readoriJsoupExtras", bool(app_profiles.current_app_profile().jsoup_shim_extras))
-        ctx.set("__readoriListNonEnumerable", bool(app_profiles.current_app_profile().js_list_helpers_non_enumerable))
-        ctx.set("__readoriGetStringUnescapeFlag", bool(app_profiles.current_app_profile().get_string_unescape_flag))
-        ctx.set("__readoriGetElementsJsonObjects", bool(app_profiles.current_app_profile().js_get_elements_json_objects))
-        # R158 (1.1.2): hutool Base64, StrResponse constructor, Map.get on a JSON-object `result`, java.setContent keeps `result`.
-        for _flag_name, _flag_value in _r158_js_flags().items():
-            ctx.set(_flag_name, _flag_value)
     except Exception:
         pass
 
@@ -7426,24 +7693,18 @@ def drain_quickjs_interactions(ctx: Any, runtime: RuleRuntime) -> None:
 
 
 def install_quickjs_app_cryptojs(ctx: Any, plan: dict[str, bool], phase: str) -> None:
-    """phase "jslib": 1.1.1 fake global / 1.1.2 builtin before jsLib. phase "code": 1.1.2 builtin before the rule script.
+    """phase "jslib": the CryptoJS builtin before jsLib. phase "code": the builtin before the rule script.
 
     Every install is best-effort (the App clears a failed install's exception too).
     """
     if phase == "jslib":
-        if plan.get("legacyCryptoJS"):
-            source = app_profiles.APP_111_CRYPTOJS_POLYFILL
-        elif plan.get("cryptoJSBeforeJsLib"):
-            source = app_profiles.APP_112_CRYPTOJS_BUILTIN
-        else:
+        if not plan.get("cryptoJSBeforeJsLib"):
             return
-    else:
-        if not plan.get("cryptoJSBeforeCode"):
-            return
-        source = app_profiles.APP_112_CRYPTOJS_BUILTIN
+    elif not plan.get("cryptoJSBeforeCode"):
+        return
     try:
         # The native bridges (__readoriCryptoJS*) are already JS globals from install_quickjs_app_globals.
-        ctx.eval(source)
+        ctx.eval(app_profiles.APP_CRYPTOJS_BUILTIN)
     except Exception:
         pass
 
@@ -7543,7 +7804,9 @@ def node_launch_command(node: str) -> list[str]:
     return [node, *flags, script] if script else [node, *flags, "-e", NODE_JS_RUNNER]
 
 
-def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, extra_vars: dict[str, Any] | None = None) -> str:
+def evaluate_js_with_node(
+    script: str, input_text: str, runtime: RuleRuntime, extra_vars: dict[str, Any] | None = None, final: bool = False
+) -> str:
     node = node_binary_path()
     if not node:
         return ""
@@ -7554,6 +7817,7 @@ def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, ex
     extra_vars.setdefault("__readoriRequestLog", [])
     payload = {
         "code": script,
+        "finalValue": final,
         "inputText": input_text,
         "baseUrl": runtime.base_url,
         "sourceUrl": runtime.source_url,
@@ -7611,18 +7875,12 @@ def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, ex
         "sourceLoginHeader": runtime.source_login_header,
         "sourceLoginInfo": runtime.source_login_info,
         "sourceConcurrentRate": runtime.source_concurrent_rate,
-        "headers": runtime.headers,
+        "headers": source_own_headers(runtime),
         "variables": runtime.variables or {},
         "extraVars": extra_vars,
         "jsLib": _js_lib_for_engine(runtime),
         "javaApi": _build_java_api_js(runtime),
         "allowsUserInteraction": bool(getattr(runtime, "allows_user_interaction", True)),
-        "getElementReturnsList": bool(app_profiles.current_app_profile().get_element_returns_list),
-        "jsoupExtras": bool(app_profiles.current_app_profile().jsoup_shim_extras),
-        "listNonEnumerable": bool(app_profiles.current_app_profile().js_list_helpers_non_enumerable),
-        "getStringUnescapeFlag": bool(app_profiles.current_app_profile().get_string_unescape_flag),
-        "getElementsJsonObjects": bool(app_profiles.current_app_profile().js_get_elements_json_objects),
-        "r158Flags": _r158_js_flags(),
         "tailControlFlow": _js_tail_is_control_flow(script),
         "appJs": app_js_plan,
         "appJsSources": app_cryptojs_sources(app_js_plan),
@@ -7638,7 +7896,7 @@ def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, ex
     def run_node(current_payload: dict[str, Any]) -> dict[str, Any] | None:
         # R158: the App has no JS CPU limit of its own; a source is bounded by the per-source bulk timeout (BookSourceValidator.swift
         # bulkTimeoutCeiling 15 s for >= 100 sources, 20 s otherwise), and `remaining_source_validation_seconds` clamps to what is left of that
-        # budget. A fixed 4 s cut was the CI-only `TimeoutExpired` on shubl / shuqi when many workers started node processes at once.
+        # budget. A fixed 4 s cut was the CI-only `TimeoutExpired` on sample-l / sample-m when many workers started node processes at once.
         node_timeout = remaining_source_validation_seconds(NODE_JS_SUBPROCESS_SECONDS)
         # R145b: minimal environment (no server token / API key reaches source scripts) + Node permission model.
         env = node_sandbox_env()
@@ -7654,6 +7912,8 @@ def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, ex
                 env=env,
             )
         except Exception as _swallowed:
+            if isinstance(_swallowed, subprocess.TimeoutExpired):
+                note_script_cut_short("time")
             note_debug_error("node js subprocess", _swallowed)
             return None
         if proc.returncode != 0:
@@ -7685,13 +7945,8 @@ def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, ex
             return ""
         for interaction_kind in node_result.get("interactions") or []:
             record_suppressed_interaction(runtime, str(interaction_kind))
-        # If the rule already produced a value, any logged browser/navigation
-        # requests are side effects rather than missing data dependencies. Do
-        # not turn guarded CAPTCHA/settings fallbacks into extra validation I/O.
-        # R157 (js G2 jjwxc): a pass that THREW (a dynamic request still answered "" before its fixture existed) has not produced
-        # a value even if the error handler returned text; only an error-free non-empty result ends the replay.
-        if str(node_result.get("value") or "") and not node_result.get("scriptError"):
-            break
+        # A value does not end the replay: `'<p>' + java.ajax(url) + '</p>'` has one while the request is still unanswered; the App
+        # sends every request the script makes.
         discovered = (
             materialize_js_request_log_fixtures(
                 node_result.get("requests"),
@@ -7710,6 +7965,8 @@ def evaluate_js_with_node(script: str, input_text: str, runtime: RuleRuntime, ex
         return ""
     # R147 (H9): the replay loop above re-runs the script; only the final run's java.log output is reported.
     emit_debug_log_messages(node_result.get("logs"))
+    if node_result.get("cutShort"):
+        note_script_cut_short("time")
     if node_result.get("scriptError"):
         record_script_error(runtime, str(node_result.get("scriptError")), script)
     variables = node_result.get("variables")
@@ -7746,7 +8003,7 @@ def _source_comment_crypto_needed(code: str, runtime: RuleRuntime) -> bool:
 
 
 def _js_obfuscated_needs_node(code: str) -> bool:
-    """R158 (F, lcread): a jsfuck-style script with renamed non-ASCII identifiers builds its `java.*` calls (the anti-tamper
+    """R158 (F, sample-u): a jsfuck-style script with renamed non-ASCII identifiers builds its `java.*` calls (the anti-tamper
     `java.HMacBase64(source.bookSourceComment, 'HmacSHA256', key)` + DES decrypt) from characters at run time, so the text scan of
     `js_requires_node_crypto` cannot see them and QuickJS degrades HMacBase64 to a plain base64 (the App runs the native HMAC in
     JavaScriptCore, JSEngine.swift `HMacBase64`). Such a script (long, mostly characters above U+2000, no literal `java.`) goes to node."""
@@ -7859,6 +8116,15 @@ def collect_static_js_request_urls(script: str, include_browser_await: bool = Tr
             return
         requests_out.append((method.upper(), value, body or "", follow_redirects))
 
+    def says_everything(end: int) -> bool:
+        """The call ends here or with an empty header object. A body or headers the script works out are only known once it runs; an answer
+        fetched without them would be taken for the real one."""
+        return re.match(r"\s*(?:,\s*(?:\{\s*\}|null|undefined)\s*)*\)", code[end:]) is not None
+
+    def has_no_headers(end: int) -> bool:
+        """`java.connect(url)`: with a header object, even an empty one, the source's headers are not sent."""
+        return re.match(r"\s*(?:,\s*(?:null|undefined)\s*)?\)", code[end:]) is not None
+
     string_re = r"""(['"])((?:\\.|(?!\1).)*?)\1"""
     for name in (
         "ajax", "connect", "startBrowserAwait", "startBrowserAwaitAwait",
@@ -7867,28 +8133,30 @@ def collect_static_js_request_urls(script: str, include_browser_await: bool = Tr
         if not include_browser_await and name.startswith("startBrowserAwait"):
             continue
         pattern = rf"""java\s*\.\s*{name}\s*\(\s*{string_re}"""
+        complete = {"ajax": says_everything, "connect": has_no_headers}.get(name)
         for match in re.finditer(pattern, code):
-            add("GET", decode_literal(match.group(2)))
+            if complete is None or complete(match.end()):
+                add("GET", decode_literal(match.group(2)))
     for name, method in (("getResponse", "GET"), ("head", "HEAD")):
         pattern = rf"""java\s*\.\s*{name}\s*\(\s*{string_re}"""
         for match in re.finditer(pattern, code):
-            add(method, decode_literal(match.group(2)), follow_redirects=False)
+            if says_everything(match.end()):
+                add(method, decode_literal(match.group(2)), follow_redirects=False)
     # AnalyzeRule.get(key) is the one-argument variable lookup. The network
     # overload is JsExtensions.get(url, headers) and therefore requires a
     # second argument even when the key happens to look like an absolute URL.
-    get_pattern = rf"""java\s*\.\s*get\s*\(\s*{string_re}\s*,"""
+    get_pattern = rf"""java\s*\.\s*get\s*\(\s*{string_re}"""
     for match in re.finditer(get_pattern, code):
-        add("GET", decode_literal(match.group(2)), follow_redirects=False)
-    get_absolute_pattern = rf"""java\s*\.\s*get\s*\(\s*{string_re}"""
-    for match in re.finditer(get_absolute_pattern, code):
         literal = decode_literal(match.group(2))
-        if "://" in literal:
+        if says_everything(match.end()) and ("://" in literal or code[match.end():].lstrip().startswith(",")):
             add("GET", literal, follow_redirects=False)
     webview_pattern = rf"""java\s*\.\s*web[Vv]iew(?:GetSource|GetOverrideUrl)?\s*\(\s*(?:null|undefined|['"][^'"]*['"])?\s*,\s*{string_re}"""
     for match in re.finditer(webview_pattern, code):
         add("GET", decode_literal(match.group(2)))
     post_pattern = rf"""java\s*\.\s*(?:post|postBody)\s*\(\s*{string_re}\s*(?:,\s*{string_re})?"""
     for match in re.finditer(post_pattern, code):
+        if not says_everything(match.end()):
+            continue
         body = decode_literal(match.group(4)) if match.lastindex and match.lastindex >= 4 and match.group(4) is not None else ""
         add("POST", decode_literal(match.group(2)), body, follow_redirects=False)
     ajax_all_pattern = rf"""java\s*\.\s*ajaxAll\s*\(\s*\[([^\]]*)\]"""
@@ -7904,6 +8172,41 @@ def collect_static_js_request_urls(script: str, include_browser_await: bool = Tr
         seen.add(item)
         deduped.append(item)
     return deduped
+
+
+OWN_HEADERS_MARK = "__readoriOwnHeaders"  # see __readoriOwnHeaders in the java shim
+
+
+def source_own_headers(runtime: RuleRuntime) -> dict[str, str]:
+    """What a script sees as the headers of the source: without the Accept, Accept-Language and Referer that NetworkManager adds to a page
+    request (`make_runtime`)."""
+    page_defaults = {**APP_DEFAULT_REQUEST_HEADERS, "Referer": runtime.source_default_referer, "User-Agent": None}
+    return {name: value for name, value in (runtime.headers or {}).items() if page_defaults.get(name) != value}
+
+
+def script_request_headers(runtime: RuleRuntime, given: Any = None) -> dict[str, str]:
+    """The headers of a request a script makes (JSEngine.syncRequestProxy / syncAnalyzeUrlProxy): `java.ajax` / `connect(url)` send those of the
+    source, `java.get` / `post` / `head` / `connect(url, headers)` only the ones they are given (OWN_HEADERS_MARK). The Accept and
+    Referer a page request gets by default are missing in both."""
+    extra = {str(name): str(value) for name, value in given.items() if name and value is not None} if isinstance(given, dict) else {}
+    own = extra.pop(OWN_HEADERS_MARK, "") == "1"
+    headers = {name: APP_DEFAULT_REQUEST_HEADERS[name] for name in ("User-Agent", "Accept-Language")}
+    for name, value in [*({} if own else source_own_headers(runtime)).items(), *extra.items()]:
+        for same in [known for known in headers if known.lower() == name.lower()]:
+            del headers[same]
+        headers[name] = value
+    return headers
+
+
+def script_request_key(method: str, address: str, body: str = "", given: Any = None, follow_redirects: bool = True) -> str:
+    """Under what the answer to a script's request is kept: another method, body, header or redirect rule is another request, even at the same
+    address. `given`: the headers the script passes on. __readoriRequestKey in the java shim writes the same text."""
+    pairs = [
+        [str(name).lower(), value if isinstance(value, str) else json.dumps(value)]
+        for name, value in (given if isinstance(given, dict) else {}).items() if value is not None
+    ]
+    pairs.sort(key=lambda pair: pair[0])
+    return json.dumps([method.upper(), address, body, follow_redirects, pairs], ensure_ascii=False, separators=(",", ":"))
 
 
 def materialize_js_request_log_fixtures(
@@ -7930,22 +8233,18 @@ def materialize_js_request_log_fixtures(
         target = str(entry.get("url") or "").strip()
         if not target or urlparse(target).scheme.lower() not in {"http", "https"}:
             continue
-        if target in known or target in generated:
-            continue
         method = str(entry.get("method") or "GET").upper()
         if method not in {"GET", "POST", "HEAD"}:
             continue
         body = str(entry.get("body") or "")
-        headers = dict(runtime.headers or {})
-        raw_headers = entry.get("headers")
-        if isinstance(raw_headers, dict):
-            headers.update({
-                str(key): str(value)
-                for key, value in raw_headers.items()
-                if key and value is not None
-            })
+        key = str(entry.get("key") or "") or script_request_key(
+            method, target, body, entry.get("headers"), entry.get("followRedirects") is not False
+        )
+        if key in known or key in generated or target in known:  # a bare address: see __readoriLookupResponseFixture
+            continue
+        headers = script_request_headers(runtime, entry.get("headers"))
         response_meta: dict[str, Any] = {}
-        text, final_url, status = fetch_text(
+        text, final_url, status = fetch_script_text(
             network_session,
             target,
             method=method,
@@ -7965,9 +8264,7 @@ def materialize_js_request_log_fixtures(
         }
         if response_meta.get("bodyBase64"):
             payload["bodyBase64"] = response_meta["bodyBase64"]
-        generated[target] = payload
-        if final_url:
-            generated[final_url] = payload
+        generated[key] = payload
     return generated
 
 
@@ -7975,7 +8272,11 @@ def build_js_response_fixtures(script: str, runtime: RuleRuntime) -> dict[str, d
     fixtures: dict[str, dict[str, Any]] = {}
     # App batch validation blocks startBrowserAwait (the script throws before any request), so nothing is prefetched.
     browser_await_allowed = bool(getattr(runtime, "allows_user_interaction", True))
-    static_requests = collect_static_js_request_urls(script, include_browser_await=browser_await_allowed)
+    static_requests: list[tuple[str, str, str, bool, dict[str, str]]] = [
+        # java.get / post / head do not follow redirects and send none of the source's headers
+        (method, url, body, follow_redirects, {} if follow_redirects else {OWN_HEADERS_MARK: "1"})
+        for method, url, body, follow_redirects in collect_static_js_request_urls(script, include_browser_await=browser_await_allowed)
+    ]
     variable_urls = {
         "baseUrl": runtime.base_url,
         "sourceUrl": runtime.source_url,
@@ -7986,9 +8287,9 @@ def build_js_response_fixtures(script: str, runtime: RuleRuntime) -> dict[str, d
         if not variable_url:
             continue
         if browser_await_allowed and re.search(rf"java\s*\.\s*startBrowserAwait(?:Await)?\s*\(\s*{variable_name}\b", script or ""):
-            static_requests.append(("GET", variable_url, "", True))
+            static_requests.append(("GET", variable_url, "", True, {}))
         if re.search(rf"java\s*\.\s*web[Vv]iew(?:GetSource|GetOverrideUrl)?\s*\(\s*(?:null|undefined|['\"][^'\"]*['\"])?\s*,\s*{variable_name}\b", script or ""):
-            static_requests.append(("GET", variable_url, "", True))
+            static_requests.append(("GET", variable_url, "", True, {}))
     for alias in re.findall(
         r"\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*java\s*\.\s*ruleUrl\b",
         script or "",
@@ -7997,7 +8298,7 @@ def build_js_response_fixtures(script: str, runtime: RuleRuntime) -> dict[str, d
             rf"java\s*\.\s*startBrowserAwait(?:Await)?\s*\(\s*{re.escape(alias)}\b",
             script or "",
         ):
-            static_requests.append(("GET", runtime.rule_url, "", True))
+            static_requests.append(("GET", runtime.rule_url, "", True, {}))
     if runtime.rule_url and re.search(
         r"java\s*\.\s*getStrResponse\s*\(",
         script or "",
@@ -8007,25 +8308,28 @@ def build_js_response_fixtures(script: str, runtime: RuleRuntime) -> dict[str, d
             runtime.rule_url,
             runtime.rule_request_body,
             True,
+            source_own_headers(runtime),  # the shim passes on `headers`, which the script may have changed
         ))
     if not static_requests:
         return fixtures
     session = requests.Session()
-    seen_requests: set[tuple[str, str, str, bool]] = set()
-    for method, raw_url, body, follow_redirects in static_requests:
-        request_key = (method, raw_url, body, follow_redirects)
-        if request_key in seen_requests:
-            continue
-        seen_requests.add(request_key)
+    for method, raw_url, body, follow_redirects, given in static_requests:
         url_part, opts = parse_url_options(raw_url)
         effective_method = str(opts.get("method") or method or "GET").upper()
-        effective_body = str(opts.get("body") if opts.get("body") is not None else body or "")
-        target = urljoin(runtime.base_url or runtime.book_source_url or runtime.source_url, url_part)
-        headers = dict(runtime.headers or {})
+        effective_body = opts.get("body") if opts.get("body") is not None else body or ""
+        if isinstance(effective_body, (dict, list)):
+            effective_body = json.dumps(effective_body, ensure_ascii=False, separators=(",", ":"))
+        effective_body = str(effective_body)
+        target = app_profiles.join_url(runtime.base_url or runtime.book_source_url or runtime.source_url, url_part)
         if isinstance(opts.get("headers"), dict):
-            headers = merge_request_headers(headers, opts["headers"])
+            given = {**given, **opts["headers"]}
+        keys = [script_request_key(effective_method, address, effective_body, given, follow_redirects) for address in (url_part, target)]
+        if keys[1] in fixtures:
+            fixtures[keys[0]] = fixtures[keys[1]]
+            continue
+        headers = script_request_headers(runtime, given)
         response_meta: dict[str, Any] = {}
-        text, final_url, status = fetch_text(
+        text, final_url, status = fetch_script_text(
             session,
             target,
             method=effective_method,
@@ -8041,9 +8345,7 @@ def build_js_response_fixtures(script: str, runtime: RuleRuntime) -> dict[str, d
             "headers": response_meta.get("headers", {}),
             "cookies": response_meta.get("cookies", {}),
         }
-        fixtures[raw_url] = payload
-        fixtures[url_part] = payload
-        fixtures[target] = payload
+        fixtures.update(dict.fromkeys(keys, payload))
     return fixtures
 
 
@@ -8160,15 +8462,12 @@ def build_rar_script_fixtures(
         if not re.match(r"^https?://", raw_url, flags=re.I):
             continue
         url_part, opts = parse_url_options(raw_url)
-        target = urljoin(
+        target = app_profiles.join_url(
             runtime.base_url or runtime.book_source_url or runtime.source_url,
             url_part,
         )
-        headers = dict(runtime.headers or {})
-        if isinstance(opts.get("headers"), dict):
-            headers = merge_request_headers(headers, opts["headers"])
         try:
-            data, final_url, _ = fetch_bytes(session, target, headers=headers)
+            data, final_url, _ = fetch_script_bytes(session, target, headers=script_request_headers(runtime, opts.get("headers")))
         except Exception:
             continue
         add_document([raw_url, url_part, target, final_url], data)
@@ -8312,16 +8611,46 @@ def repair_glued_var_declarations(script: str) -> str:
     return repaired
 
 
+def note_script_cut_short(limit: str) -> None:
+    """This computer stopped a script at its own limit (``time`` / ``memory``).  Not an error of the source and no part of a
+    verdict; the rule preview reads it to say why nothing came back."""
+    _thread_local.script_cut_short = limit
+
+
+def script_cut_short(*, reset: bool = False) -> str:
+    limit = getattr(_thread_local, "script_cut_short", "")
+    if reset:
+        _thread_local.script_cut_short = ""
+    return limit
+
+
 def _quickjs_error_message(error: BaseException) -> str:
     text = str(error or "").strip()
     # quickjs.JSException text is "ReferenceError: x is not defined\n    at …".
     first = text.splitlines()[0].strip() if text else ""
     if re.search(r"interrupted|timed out|out of memory", first, flags=re.I):
+        note_script_cut_short("memory" if "memory" in first.lower() else "time")
         return ""  # engine limits are not source-script exceptions
     if first == "TypeError: not a function":
         # QuickJS drops the callee text; V8 / JavaScriptCore both say "<callee> is not a function".
         first = "TypeError: value is not a function"
     return first or type(error).__name__
+
+
+OBJECT_AS_TEXT = "[object Object]"
+
+
+def _quickjs_final_text(ctx: Any, value: Any) -> str:
+    """`quickjs_value_text` for the last segment of a rule: a plain object is what JavaScript prints for it, as in the App and in Legado. (A
+    segment in the middle hands the next one the object as JSON.)"""
+    if callable(getattr(value, "json", None)):
+        try:
+            ctx.set("__readoriFinalValue", value)
+            if ctx.eval("!Array.isArray(__readoriFinalValue) && String(__readoriFinalValue)") == OBJECT_AS_TEXT:
+                return OBJECT_AS_TEXT
+        except Exception:
+            pass
+    return quickjs_value_text(value)
 
 
 def quickjs_value_text(value: Any) -> str:
@@ -8371,6 +8700,7 @@ _JS_LIST_URL_ATTR_RE = re.compile(r"@\s*(?:href|src|data-src|data-href|action)\s
 def evaluate_js_string_list(rule: str, html: str, runtime: RuleRuntime) -> list[str]:
     """java.getStringList(rule): the rule's values; href / src style attributes come back resolved like the Node native."""
     mode = "json" if is_json_content(html) else "html"
+    note_rule_input(html)
     values = evaluate_rule(rule, html, runtime, mode)
     if mode != "html" or not values or "<js>" in rule or "@js:" in rule or "{{" in rule:
         return values
@@ -8383,7 +8713,7 @@ def evaluate_js_string_list(rule: str, html: str, runtime: RuleRuntime) -> list[
         if not branch_values:
             continue
         if _JS_LIST_URL_ATTR_RE.search(branch):
-            return [urljoin(base, str(value)) if value else value for value in branch_values]
+            return [app_profiles.join_url(base, str(value)) if value else value for value in branch_values]
         return values
     return values
 
@@ -8399,7 +8729,7 @@ _JAVA_LENGTH_REPLACEMENT = ".__readoriJavaLength()"
 
 @functools.lru_cache(maxsize=64)
 def rewrite_java_string_length_calls(code: str) -> str:
-    """R159 G2 (1.1.2 `js_string_length_method`; mysignal `k.length()`): Rhino (Legado) exposes java.lang.String methods on JS strings, so
+    """R159 G2 (mysignal `k.length()`): Rhino (Legado) exposes java.lang.String methods on JS strings, so
     `"abc".length()` is 3; QuickJS / JavaScriptCore strings only have the numeric `length` property, and the property cannot be turned into a
     callable. Every member call `.length()` in CODE is rewritten to `.__readoriJavaLength()`: a non-enumerable `Object.prototype` helper
     (`JAVA_LENGTH_HELPER_JS`) calls an own `length()` method when the object has one (the file proxy, a jsLib stack / queue class), returns the
@@ -8557,10 +8887,10 @@ def rewrite_java_string_length_calls(code: str) -> str:
     return "".join(out)
 
 
-# Installed by the java prelude when the profile flag is on (`__readoriJavaLengthHelper`); same text as the App's `javaStringLengthHelperScript`.
+# Installed by the java prelude; same text as the App's `javaStringLengthHelperScript`.
 JAVA_LENGTH_HELPER_JS = r"""
 try {
-  if (typeof __readoriJavaLengthHelper !== 'undefined' && __readoriJavaLengthHelper && !Object.prototype.__readoriJavaLength) {
+  if (!Object.prototype.__readoriJavaLength) {
     Object.defineProperty(Object.prototype, '__readoriJavaLength', {
       enumerable: false,
       configurable: true,
@@ -8580,20 +8910,20 @@ try {
 def _source_comment_for_engine(runtime: "RuleRuntime") -> str:
     """`source.bookSourceComment` as the engine sees it (the comment is eval()ed as code by some sources: mysignal)."""
     comment = runtime.source_book_source_comment
-    if comment and app_profiles.current_app_profile().js_string_length_method:
+    if comment:
         return rewrite_java_string_length_calls(comment)
     return comment
 
 
 def _js_lib_for_engine(runtime: "RuleRuntime") -> str:
-    """The shared jsLib as the engine evaluates it: App 1.1.2 strips Unicode format characters from it like from every script
+    """The shared jsLib as the engine evaluates it: the App strips Unicode format characters from it like from every script
     (`JSEngine` bootstrap `strippingJSFormatCharactersOutsideStrings`) and relaxes parameter redeclarations (R158 D1)."""
     lib = runtime.js_lib or ""
-    if lib and app_profiles.current_app_profile().js_strip_format_chars:
+    if lib:
         lib = strip_js_format_characters_outside_strings(lib)
-    if lib and app_profiles.current_app_profile().js_param_redeclare_relaxed:
+    if lib:
         lib = relax_parameter_redeclarations(lib)
-    if lib and app_profiles.current_app_profile().js_string_length_method:
+    if lib:
         lib = rewrite_java_string_length_calls(lib)
     return lib
 
@@ -8749,7 +9079,7 @@ def _js_code_mask(source: str) -> list[bool]:
 
 @functools.lru_cache(maxsize=64)
 def relax_parameter_redeclarations(code: str) -> str:
-    """R158 D1 (1.1.2 `js_param_redeclare_relaxed`; gongzicp): `function f(text, key, iv) { let key = "..."; ... }`. Rhino (Legado) treats a
+    """R158 D1 (sample-q): `function f(text, key, iv) { let key = "..."; ... }`. Rhino (Legado) treats a
     function-body `let` that repeats a parameter name as an assignment to the parameter; JavaScriptCore (App) and QuickJS reject it as an
     early SyntaxError, so the whole jsLib fails to load. Mirrors App `JSEngine.relaxingParameterRedeclarations`: the `let` / `const` keyword
     of a declaration at the outermost brace depth of a `function` body whose first declarator is one of the function's own parameters is
@@ -8874,7 +9204,7 @@ def relax_parameter_redeclarations(code: str) -> str:
 
 
 def strip_js_format_characters_outside_strings(code: str) -> str:
-    """R156 (U+200B, App profile 1.1.2): Rhino (Legado, TokenStream.getChar(skipFormattingChars = true)) skips Unicode format
+    """R156 (U+200B): Rhino (Legado, TokenStream.getChar(skipFormattingChars = true)) skips Unicode format
     characters (Cf: U+200B, U+200C, U+200D, U+2060, ...) everywhere outside string / template text, so a script such as
     `source.getSource()` copied with a zero-width space (U+200B) in the name runs in Legado, while QuickJS / JavaScriptCore reject it.
     Mirrors `JSEngine.strippingJSFormatCharactersOutsideStrings`: strings, templates, comments and regex literals are copied
@@ -8963,24 +9293,24 @@ def strip_js_format_characters_outside_strings(code: str) -> str:
     return "".join(out)
 
 
-def evaluate_js(script: str, input_text: str, runtime: RuleRuntime, extra_vars: dict[str, Any] | None = None) -> str:
+def evaluate_js(
+    script: str, input_text: str, runtime: RuleRuntime, extra_vars: dict[str, Any] | None = None, final: bool = False
+) -> str:
+    """The script's value as text. `final`: it is the result of the whole rule, see `_quickjs_final_text`."""
     code = script.strip()
     if not code:
         return ""
-    if app_profiles.current_app_profile().js_strip_format_chars:
-        code = strip_js_format_characters_outside_strings(code)
-    if app_profiles.current_app_profile().js_param_redeclare_relaxed:
-        # R158 D1: App evaluateRuleScript = hoistTopLevelLetConstToVar(relaxingParameterRedeclarations(strip(script)))
-        code = relax_parameter_redeclarations(code)
-    if app_profiles.current_app_profile().js_string_length_method:
-        code = rewrite_java_string_length_calls(code)
+    code = strip_js_format_characters_outside_strings(code)
+    # R158 D1: App evaluateRuleScript = hoistTopLevelLetConstToVar(relaxingParameterRedeclarations(strip(script)))
+    code = relax_parameter_redeclarations(code)
+    code = rewrite_java_string_length_calls(code)
     code = repair_glued_var_declarations(code)
     extra_vars = dict(extra_vars or {})
     inject_rar_script_fixtures(code, runtime, extra_vars)
     ajax_result_match = re.fullmatch(r"(?:return\s+)?java\.ajax\(\s*result\s*\)\s*;?", code)
     if ajax_result_match:
-        target = urljoin(runtime.base_url, str(input_text or ""))
-        text, _, _ = fetch_text(requests.Session(), target, headers=runtime.headers)
+        target = app_profiles.join_url(runtime.base_url, str(input_text or ""))
+        text, _, _ = fetch_script_text(requests.Session(), target, headers=script_request_headers(runtime))
         return text
     json_text = extract_json(input_text)
     json_obj: Any | None = None
@@ -9019,11 +9349,11 @@ def evaluate_js(script: str, input_text: str, runtime: RuleRuntime, extra_vars: 
         if fixtures:
             extra_vars["__readoriResponseFixtures"] = fixtures
     if js_needs_node_crypto_engine(code, runtime) and node_binary_path():
-        return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars)
+        return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars, final=final)
     # R156 (searchjs J): `result` is an object only when the WHOLE input is JSON (Legado String.isJson()). A JSONP body
     # (`search({...})`) stays the string it is, so `eval(result)` evaluates the callback (the node path already does this).
     result_object = json_obj if is_legado_json_text(input_text or "") else None
-    return _evaluate_js_quickjs(code, input_text, runtime, extra_vars, result_object)
+    return _evaluate_js_quickjs(code, input_text, runtime, extra_vars, result_object, final)
 
 
 # python-quickjs refuses callbacks into Python while a time limit is set ("Can not call into Python with a time limit
@@ -9033,7 +9363,7 @@ def evaluate_js(script: str, input_text: str, runtime: RuleRuntime, extra_vars: 
 # the same with its request log). Results are cached per call position, so repeated identical calls still execute.
 QUICKJS_NATIVE_REPLAY_LIMIT = 150
 # R158 (G7): JS time summed over the replays (native calls themselves not counted). The App runs the script once and is bounded only by the
-# per-source bulk timeout (15 s, BookSourceValidator.swift bulkTimeoutCeiling); a 6 s cap cut `m.jjwxc.net` (20 sequential java.ajax plus
+# per-source bulk timeout (15 s, BookSourceValidator.swift bulkTimeoutCeiling); a 6 s cap cut `a slow source` (20 sequential java.ajax plus
 # Jsoup.parse of a 795 KB page per hit, every replay re-runs the prefix). The source deadline still clamps every native call.
 QUICKJS_NATIVE_REPLAY_SCRIPT_SECONDS = 15.0
 # R158: per-call node subprocess ceiling (the App's bulk per-source timeout, see run_node).
@@ -9119,6 +9449,7 @@ def _evaluate_js_quickjs(
     runtime: RuleRuntime,
     extra_vars: dict[str, Any] | None,
     json_obj: Any,
+    final: bool = False,
 ) -> str:
     native_results: dict[str, Any] = {}
     outcome = ""
@@ -9127,7 +9458,7 @@ def _evaluate_js_quickjs(
     for _attempt in range(QUICKJS_NATIVE_REPLAY_LIMIT):
         state = {"pending": [], "miss": None, "bridge": None}
         started = time.monotonic()
-        outcome = _evaluate_js_quickjs_attempt(code, input_text, runtime, extra_vars, json_obj, native_results, state)
+        outcome = _evaluate_js_quickjs_attempt(code, input_text, runtime, extra_vars, json_obj, native_results, state, final)
         script_seconds += time.monotonic() - started
         miss = state["miss"]
         bridge = state["bridge"]
@@ -9193,9 +9524,13 @@ def _evaluate_js_quickjs_attempt(
     json_obj: Any,
     native_results: dict[str, Any],
     state: dict[str, Any],
+    final: bool = False,
 ) -> str:
     pending: list[Callable[[], None]] = state["pending"]
     js_ctx = None
+
+    def value_text(value: Any) -> str:
+        return _quickjs_final_text(js_ctx, value) if final else quickjs_value_text(value)
 
     def defer_script_error(message: str) -> None:
         pending.append(lambda: record_script_error(runtime, message, code))
@@ -9203,7 +9538,7 @@ def _evaluate_js_quickjs_attempt(
     try:
         raw_ctx = make_quickjs_context()
         if raw_ctx is None:
-            return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars)
+            return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars, final=final)
         ctx = _QuickJSNativeBridge(raw_ctx, native_results)
         js_ctx = ctx
         state["bridge"] = ctx
@@ -9312,7 +9647,7 @@ def _evaluate_js_quickjs_attempt(
         # R155 (G): configurable globalThis properties instead of `var` (non-configurable): Rhino lets a source script
         # declare its own `let headers = {...}`; a QuickJS top-level `var headers` made that a redeclaration SyntaxError
         # (JSEngine.swift:2348 installs them with setObject, also configurable).
-        ctx.eval(f"globalThis.headers = {json.dumps(runtime.headers, ensure_ascii=False)};")
+        ctx.eval(f"globalThis.headers = {json.dumps(source_own_headers(runtime), ensure_ascii=False)};")
         ctx.eval(f"globalThis.variables = {json.dumps(runtime.variables or {}, ensure_ascii=False)};")
         try:
             ctx.eval(
@@ -9365,14 +9700,13 @@ def _evaluate_js_quickjs_attempt(
             )
         except Exception:
             pass
-        if app_profiles.current_app_profile().js_get_element_json_whole_value:
-            try:
-                ctx.add_callable(
-                    "__readoriEvaluateWholeJson",
-                    lambda rule, html: evaluate_json_whole_value(str(rule or ""), str(html or "")),
-                )
-            except Exception:
-                pass
+        try:
+            ctx.add_callable(
+                "__readoriEvaluateWholeJson",
+                lambda rule, html: evaluate_json_whole_value(str(rule or ""), str(html or "")),
+            )
+        except Exception:
+            pass
         try:
             ctx.add_callable(
                 "__readoriPercentEncodeNative",
@@ -9401,7 +9735,7 @@ def _evaluate_js_quickjs_attempt(
             def _to_url_json(url: str, explicit_base: str) -> str:
                 raw_url = str(url or "")
                 raw_base = str(explicit_base or "")
-                target = urljoin(raw_base, raw_url) if raw_base else raw_url
+                target = app_profiles.join_url(raw_base, raw_url) if raw_base else raw_url
                 parsed = urlparse(target)
                 if not parsed.scheme:
                     return "{}"
@@ -9432,23 +9766,21 @@ def _evaluate_js_quickjs_attempt(
             pass
         try:
             def _ajax(url: str) -> str:
-                target = urljoin(runtime.base_url, str(url or ""))
-                text, _, _ = fetch_text(requests.Session(), target, headers=runtime.headers)
+                target = app_profiles.join_url(runtime.base_url, str(url or ""))
+                text, _, _ = fetch_script_text(requests.Session(), target, headers=script_request_headers(runtime))
                 return text
             ctx.add_callable("__readoriAjax", _ajax)
         except Exception:
             pass
         try:
             def _ajax_post(url: str, body: str, request_headers: str) -> str:
-                target = urljoin(runtime.base_url, str(url or ""))
-                headers = dict(runtime.headers or {})
+                target = app_profiles.join_url(runtime.base_url, str(url or ""))
                 try:
                     parsed_headers = json.loads(str(request_headers or "{}"))
-                    if isinstance(parsed_headers, dict):
-                        headers.update({str(k): str(v) for k, v in parsed_headers.items() if v is not None})
                 except Exception:
-                    pass
-                text, _, _ = fetch_text(requests.Session(), target, method="POST", headers=headers, body=str(body or ""))
+                    parsed_headers = {}
+                headers = script_request_headers(runtime, parsed_headers)
+                text, _, _ = fetch_script_text(requests.Session(), target, method="POST", headers=headers, body=str(body or ""))
                 return text
             ctx.add_callable("__readoriAjaxPost", _ajax_post)
         except Exception:
@@ -9461,19 +9793,14 @@ def _evaluate_js_quickjs_attempt(
                 request_headers: str,
                 follow_redirects: bool,
             ) -> str:
-                target = urljoin(runtime.base_url, str(url or ""))
+                target = app_profiles.join_url(runtime.base_url, str(url or ""))
                 try:
                     parsed_headers = json.loads(str(request_headers or "{}"))
                 except Exception:
                     parsed_headers = {}
-                headers = dict(runtime.headers)
-                if isinstance(parsed_headers, dict):
-                    headers.update({
-                        str(key): str(value)
-                        for key, value in parsed_headers.items()
-                    })
+                headers = script_request_headers(runtime, parsed_headers)
                 response_meta: dict[str, Any] = {}
-                text, final_url, status = fetch_text(
+                text, final_url, status = fetch_script_text(
                     requests.Session(),
                     target,
                     method=str(method or "GET"),
@@ -9497,9 +9824,10 @@ def _evaluate_js_quickjs_attempt(
         except Exception:
             pass
         try:
-            def _ajax_bytes_base64(url: str) -> str:
-                target = urljoin(runtime.base_url, str(url or ""))
-                data, _, _ = fetch_bytes(requests.Session(), target, headers=runtime.headers)
+            def _ajax_bytes_base64(url: str, request_headers: str = "") -> str:
+                target = app_profiles.join_url(runtime.base_url, str(url or ""))
+                headers = script_request_headers(runtime, json.loads(request_headers) if request_headers else None)
+                data, _, _ = fetch_script_bytes(requests.Session(), target, headers=headers)
                 return base64.b64encode(data).decode("ascii")
             ctx.add_callable("__readoriAjaxBytesBase64", _ajax_bytes_base64)
         except Exception:
@@ -9523,26 +9851,6 @@ def _evaluate_js_quickjs_attempt(
         try:
             ctx.add_callable("__readoriSevenZipEntryNative", seven_zip_entry_json)
             ctx.add_callable("__readoriSevenZipEntriesNative", seven_zip_entries_json)
-        except Exception:
-            pass
-        try:
-            def _head_header(url: str, key: str) -> str:
-                target = urljoin(runtime.base_url, str(url or ""))
-                try:
-                    request_timeout = remaining_source_validation_seconds(REQUEST_TIMEOUT)
-                    response = requests.head(
-                        target,
-                        headers=runtime.headers,
-                        timeout=(min(REQUEST_CONNECT_TIMEOUT, request_timeout), request_timeout),
-                        allow_redirects=False,
-                    )
-                    value = response.headers.get(str(key or ""), "")
-                    if str(key or "").lower() == "location" and value:
-                        return urljoin(target, value)
-                    return value
-                except Exception:
-                    return ""
-            ctx.add_callable("__readoriHeadHeader", _head_header)
         except Exception:
             pass
 
@@ -9585,7 +9893,7 @@ def _evaluate_js_quickjs_attempt(
         direct_empty_completion = False  # R158d: the script's completion value is a DEFINED "" (not undefined / null)
         try:
             ret = ctx.eval(code)
-            text = quickjs_value_text(ret)
+            text = value_text(ret)
             if text and text != "undefined":
                 sync_quickjs_variables()
                 return text
@@ -9593,14 +9901,14 @@ def _evaluate_js_quickjs_attempt(
         except Exception as error:
             direct_error = _quickjs_error_message(error)
             if _is_global_redeclaration_error(direct_error):
-                # R158 (D1, gongzicp): the jsLib declares `let d;` at top level and the rule script `var d = ...`. Rhino and the App accept it
+                # R158 (D1, sample-q): the jsLib declares `let d;` at top level and the rule script `var d = ...`. Rhino and the App accept it
                 # (JSEngine.hoistTopLevelLetConstToVar rewrites the top-level let / const to var and each script runs in its own function
                 # scope, `scopedEvaluationProgram`); a QuickJS global script cannot. Re-run as a direct eval inside a function: var /
                 # function declarations become locals, the completion value is kept.
                 try:
                     ret = ctx.eval("(function(){ return eval(" + json.dumps(code) + "); })()")
                     direct_error = ""
-                    text = quickjs_value_text(ret)
+                    text = value_text(ret)
                     if text and text != "undefined":
                         sync_quickjs_variables()
                         return text
@@ -9612,7 +9920,7 @@ def _evaluate_js_quickjs_attempt(
         try:
             wrapped = f"(function(){{ {code} }})()"
             ret = ctx.eval(wrapped)
-            text = quickjs_value_text(ret)
+            text = value_text(ret)
             if direct_error and not _is_top_level_return_error(direct_error):
                 defer_script_error(direct_error)
             if text and text != "undefined":
@@ -9629,26 +9937,26 @@ def _evaluate_js_quickjs_attempt(
             fallback = ctx.eval("String(result)")
             fallback_text = "" if fallback is None else str(fallback)
             sync_quickjs_variables()
-            # R158 (B, both profiles): Rhino keeps the value of the last EXECUTED expression statement when a script ends in an `if` / `for` /
-            # `switch` / `try` whose branch is not taken (ES5 completion value, ndlib `if(...){result=result}else{...}` + a false `if`), and
+            # R158 (B): Rhino keeps the value of the last EXECUTED expression statement when a script ends in an `if` / `for` /
+            # `switch` / `try` whose branch is not taken (ES5 completion value, sample-b `if(...){result=result}else{...}` + a false `if`), and
             # ES2015+ engines give `undefined`. The App falls back to the global `result` binding for an empty script value (JSEngine.swift
             # evaluate() `result.isEmpty, fallback = result`; evaluateToArray `s.isEmpty` fallbacks) and keeps the `fallback != input` guard only for
             # a script that THREW (the `hadException` branches). The validator mirrors the unguarded branch ONLY where the ES5 completion value
             # explains an unchanged `result` (a control-flow tail) - a script that merely returned "" (`{{java.get("k")}}`) still yields "".
-            # R158d (jjwxc explore junk row, 1.1.2 `js_empty_completion_keeps_empty`): a DEFINED "" completion (`if(c){java.getString(..)}` that found
-            # nothing) is "" - Legado / Rhino - and must not turn the whole list item into the field value. 1.1.1 keeps the App's `result.isEmpty` fallback.
-            empty_completion_is_final = direct_empty_completion and app_profiles.current_app_profile().js_empty_completion_keeps_empty
+            # R158d (sample-a explore junk row): a DEFINED "" completion (`if(c){java.getString(..)}` that found
+            # nothing) is "" - Legado / Rhino - and must not turn the whole list item into the field value.
+            empty_completion_is_final = direct_empty_completion
             if not script_threw and fallback_text and fallback_text == input_text and _js_tail_is_control_flow(code) and not empty_completion_is_final:
                 return fallback_text
             return fallback_text if fallback_text and fallback_text != input_text else ""
         except Exception:
             if js_ctx.has_native_miss():
                 return ""
-            return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars)
+            return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars, final=final)
     except Exception:
         if js_ctx is not None and js_ctx.has_native_miss():
             return ""
-        return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars)
+        return evaluate_js_with_node(code, input_text, runtime, extra_vars=extra_vars, final=final)
     finally:
         if js_ctx is not None:
             state["miss"] = js_ctx.first_native_miss()
@@ -9770,7 +10078,7 @@ def try_evaluate_ajax_token_search_js(script: str, runtime: RuleRuntime, extra_v
     url_match = re.search(r"""['"]([^'"]*,)\s*['"]\s*\+\s*JSON\.stringify""", script)
     url_part = url_match.group(1) if url_match else "/search,"
     if final_url and url_part.endswith(","):
-        url_part = urljoin(final_url, url_part[:-1]) + ","
+        url_part = app_profiles.join_url(final_url, url_part[:-1]) + ","
     body = f"_token={token}&kw={key}"
     return url_part + json.dumps({"body": body, "method": "POST"}, ensure_ascii=False)
 
@@ -9925,7 +10233,7 @@ def resolve_url_with_options(raw_url: str, base_url: str, headers: dict[str, Any
         return "", opts
     if url_part.lower().startswith(("http://", "https://", "@js:", "<js>")):
         return url_part, opts
-    return urljoin(base_url, url_part), opts
+    return app_profiles.join_url(base_url, url_part), opts
 
 
 def request_url_preserving_typed_data_options(url: str, opts: dict[str, Any]) -> str:
@@ -9941,11 +10249,11 @@ def sniff_source_regex_response_body(html: str, final_url: str, source_regex: st
     if not pattern:
         return ""
     try:
-        compiled = re.compile(pattern)
+        compiled = app_regex(pattern)
     except re.error:
         return ""
     for resource_url in source_regex_resource_urls(html, final_url):
-        if compiled.fullmatch(resource_url):
+        if regex_fullmatch(compiled, resource_url):
             return resource_url
     return ""
 
@@ -9981,10 +10289,34 @@ def normalize_source_regex_resource_url(raw: str, base_url: str) -> str:
     if text.startswith("//"):
         scheme = urlparse(base_url).scheme or "https"
         text = f"{scheme}:{text}"
-    return urljoin(base_url, text)
+    return app_profiles.join_url(base_url, text)
 
 
-def is_plausible_source_url(url: str) -> bool:
+def _has_foreign_part(url_part: str, decoded_lower: str, rule_authored: bool) -> bool:
+    """R337: `{}` or a second address inside an address. A source writes both on purpose (`?x={}`, `https://proxy/https://site/…`,
+    `?url=http://…`); in a link that was only guessed from a page they mean that it is no link. Two hosts glued together never work."""
+    if rule_authored:
+        return app_profiles.has_empty_braces_in_path(decoded_lower) or app_profiles.has_glued_hosts(url_part)
+    return "{}" in decoded_lower or app_profiles.has_nested_scheme(url_part)
+
+
+def _has_refused_line_break(url_part: str, decoded_lower: str, rule_authored: bool) -> bool:
+    """A line break or tab in a link that was only guessed from a page, encoded or not, means that a piece of text was taken for an address.
+    In an address a rule or a script wrote it is fine: the encoded one is sent, the plain one left out (`without_line_breaks`)."""
+    return not rule_authored and re.search(r"%0a|%0d|[\r\n\t]", url_part + decoded_lower, re.I) is not None
+
+
+def without_line_breaks(url: str) -> str:
+    """R338, like Legado (OkHttp): plain line breaks and tabs are no part of an address; what is left is requested."""
+    return re.sub(r"[\r\n\t]", "", url or "") if (url or "").lstrip()[:4].lower() == "http" else url
+
+
+def is_plausible_rule_authored_url(url: str) -> bool:
+    """BookSourceEngine.isPlausibleRuleAuthoredUrl: an address the source's own rule or template produced."""
+    return is_plausible_source_url(url) or is_plausible_request_url(url, rule_authored=True)
+
+
+def is_plausible_source_url(url: str, rule_authored: bool = False) -> bool:
     text = (url or "").strip()
     if not text or len(text) > 4096:
         return False
@@ -9997,9 +10329,9 @@ def is_plausible_source_url(url: str) -> bool:
         return False
     if "{{" in low and "}}" in low:
         return False
-    if "{}" in low:
+    if _has_foreign_part(url_part, low, rule_authored):
         return False
-    if re.search(r"%0a|%0d|[\r\n\t]", low):
+    if _has_refused_line_break(url_part, low, rule_authored):
         return False
     if any(marker in low for marker in ["<!doctype", "<html", "<head", "<body", "<script", "</", "window.__cf", "cloudflare"]):
         return False
@@ -10021,7 +10353,7 @@ def is_plausible_source_url(url: str) -> bool:
     return True
 
 
-def is_plausible_request_url(url: str) -> bool:
+def is_plausible_request_url(url: str, rule_authored: bool = False) -> bool:
     text = (url or "").strip()
     if not text or len(text) > 4096:
         return False
@@ -10034,9 +10366,9 @@ def is_plausible_request_url(url: str) -> bool:
         return False
     if "{{" in low and "}}" in low:
         return False
-    if "{}" in low:
+    if _has_foreign_part(url_part, low, rule_authored):
         return False
-    if re.search(r"%0a|%0d|[\r\n\t]", low):
+    if _has_refused_line_break(url_part, low, rule_authored):
         return False
     if any(marker in low for marker in ["<!doctype", "<html", "<head", "<body", "<script", "</", "window.__cf", "cloudflare"]):
         return False
@@ -10050,6 +10382,56 @@ def is_plausible_request_url(url: str) -> bool:
         if any(marker in path for marker in ["/book//", "/books//", "/novel//", "/novels//", "/chapter//", "/chapters//", "/info//", "/detail//", "/undefined/"]):
             return False
     return True
+
+
+APP_URL_FILTER_CATEGORY = "app url filter"
+
+
+def app_stage_request_url(url: str, options: dict[str, Any] | None, runtime: RuleRuntime) -> str:
+    """R334: what is left of a stage's request URL after BookSourceEngine.sanitizeLegadoURLFragment, "" when the App sends no request at
+    all (`NetworkError.invalidURL("")`, 网站失效). Also notes a `webView` option."""
+    if option_requests_webview(options):
+        note_app_only(runtime, app_profiles.APP_ONLY_WEBVIEW)
+    url = without_line_breaks(url)
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return url
+    out = app_profiles.strip_dangling_brace_suffix(url)
+    if not is_plausible_rule_authored_url(out):
+        event = record_network_event(url, "the App drops this URL")
+        event["category"] = APP_URL_FILTER_CATEGORY
+        event["message"] = "App 不会发出这个请求：地址不合法（App 报「URL 格式无效」）"
+        if _dbg.active():
+            _dbg.emit("warn", code="app_url_filter", url=url, value=event["message"])
+        return ""
+    return out
+
+
+def _script_request_is_refused(url: str) -> bool:
+    """R337, JSEngine.sanitizeRequestUrl: what a script asks for is sent as it is, other addresses inside it included. Only two hosts glued
+    together and pseudo addresses are refused; plain line breaks are already gone (`without_line_breaks`)."""
+    lower = (url or "").strip().lower()
+    refused = app_profiles.has_glued_hosts(lower) or lower.startswith(("javascript:", "mailto:", "blob:"))
+    if refused:
+        event = record_network_event(url, "the App drops this URL")
+        event["category"] = APP_URL_FILTER_CATEGORY
+        event["message"] = "App 不会发出脚本里的这个请求：地址不合法"
+    return refused
+
+
+def fetch_script_text(session: requests.Session, url: str, **options: Any) -> tuple[str, str, int]:
+    """`fetch_text` for java.ajax / connect / get / post."""
+    url = without_line_breaks(url)
+    body, headers = options.get("body"), options.get("headers") or {}
+    if str(options.get("method") or "").upper() == "POST" and body is not None and not _has_explicit_content_type(headers):
+        # JSEngine.syncPostProxy: only a body that starts with `{` goes out as JSON; for a page request `[` and `<` count too (`fetch_text`)
+        kind = "application/json" if str(body).strip(" \t").startswith("{") else "application/x-www-form-urlencoded"
+        options["headers"] = {**headers, "Content-Type": kind}
+    return ("", url, 0) if _script_request_is_refused(url) else fetch_text(session, url, **options)
+
+
+def fetch_script_bytes(session: requests.Session, url: str, **options: Any) -> tuple[bytes, str, int]:
+    url = without_line_breaks(url)
+    return (b"", url, 0) if _script_request_is_refused(url) else fetch_bytes(session, url, **options)
 
 
 def is_static_asset_url(url: str) -> bool:
@@ -10266,7 +10648,7 @@ def is_usable_rule_extracted_book_url(url: str, item: str, name: str, runtime: R
     # in-memory hexadecimal StrResponse before ruleBookInfo runs.
     if decode_data_url_as_hex_response(url) is not None:
         return True
-    if not is_plausible_source_url(url) or is_static_asset_url(url):
+    if not is_plausible_source_url(url, rule_authored=True) or is_static_asset_url(url):
         return False
     return True
 
@@ -10364,7 +10746,7 @@ def recover_book_detail_url_from_reader_candidate(session: requests.Session, run
         return ""
     abs_url, request_options = resolve_url_with_options(book_url, runtime.base_url)
     if not abs_url:
-        abs_url = urljoin(runtime.base_url, book_url)
+        abs_url = app_profiles.join_url(runtime.base_url, book_url)
     if not abs_url:
         return ""
     request_headers = dict(runtime.headers or {})
@@ -10395,7 +10777,7 @@ def matches_book_url_pattern(src: dict[str, Any], url: str) -> bool:
         return False
     url_part, _ = parse_url_options(text)
     try:
-        return re.fullmatch(pattern, url_part) is not None
+        return regex_fullmatch(app_regex(pattern), url_part) is not None
     except re.error:
         return False
 
@@ -10445,11 +10827,11 @@ def resolve_plausible_url(raw_url: str, base_url: str, same_host_as: str = "") -
 
 def resolve_plausible_url_preserving_options(raw_url: str, base_url: str, same_host_as: str = "") -> str:
     url_part, opts = resolve_url_with_options(raw_url, base_url)
-    # R157 (js G7 maoyan, tocContent D mowan): a `data:` carrier (`data:;base64,<payload>,{"type":"mw"}`) is a synthetic request
+    # R157 (js G7 sample-v, tocContent D sample-x): a `data:` carrier (`data:;base64,<payload>,{"type":"mw"}`) is a synthetic request
     # (Legado AnalyzeUrl.getByteArrayIfDataUri / getStrResponseAwait), not a data asset. The App accepts every `data:` URL
     # up front (BookSourceEngine.swift isPlausibleBookSourceUrl :4089), so the validator does too; it has no host to compare.
     data_carrier = (url_part or "").strip().lower().startswith("data:")
-    if not data_carrier and not is_plausible_request_url(url_part):
+    if not data_carrier and not is_plausible_rule_authored_url(url_part):
         return ""
     if same_host_as and not data_carrier and not same_host(url_part, same_host_as):
         return ""
@@ -10607,6 +10989,28 @@ def build_url_with_options(template: str, keyword: str, page: int, runtime: Rule
         runtime.book_binding = previous_binding
 
 
+def join_address_lines(template: str) -> str:
+    """BookSourceEngine.preprocessUrlTemplate (R338): an address written over several lines is one address; a line that starts another full
+    address ends it. A template with a script or `,{options}` stays as it is."""
+    lines = [line.strip() for line in re.split(r"[\n\r\x0b\x0c\x85\u2028\u2029]", template) if line.strip()]
+    low = template.lower()
+    if len(lines) < 2 or any(mark in low for mark in ("<js>", "</js>", "@js:", "%3cjs%3e", "%3c%2fjs%3e", ",{", ",%7b")) or re.search(
+        r"""(['"])(?:method|headers|body)\1""", template
+    ):
+        return template
+    leading = re.match(r"\s*\{\{([\s\S]*?)\}\}", template)
+    if leading and re.search(r"java\.|source\.|cookie|;|[a-z_$][\w$]*\s*\(", leading.group(1), re.I):
+        return template
+    address = ""
+    for line in lines:
+        if line.startswith("{{") and "://" not in line and ("(" in line or "cookie" in line.lower()):
+            continue
+        if address and line.lower().startswith(("http://", "https://")):
+            break
+        address += line
+    return address or lines[-1]
+
+
 def _leading_js_prefix_url_text(template: str, runtime: RuleRuntime, js_vars: dict[str, Any]) -> str | None:
     """R158 (D2): a template that STARTS with `<js>..</js>` and continues with URL text. Legado AnalyzeUrl.analyzeJs (:153-176) walks the
     `<js>` matches: the text before a match replaces `result` (its `@result` is substituted), the code runs with that `result`, and the text after the
@@ -10736,10 +11140,11 @@ def _option_js_headers_from_state(runtime: RuleRuntime, state: dict[str, str]) -
 def _build_url_with_options(template: str, keyword: str, page: int, runtime: RuleRuntime, session: requests.Session | None = None) -> tuple[str, dict[str, Any]]:
     # R156 (network): a plain URL template binds the keyword already in this first pass, so a `{{js}}` expression that uses
     # `key` (`data:;base64,{{java.base64Encode("/search?keyword="+key)}}`) sees it. Script URLs get it through `js_vars`.
-    # R158 (D2, both profiles; ndlib `.cn`): a `<js>..</js>` prefix followed by plain URL text is NOT a whole-template script. Legado
+    # R158 (D2; sample-b `.cn`): a `<js>..</js>` prefix followed by plain URL text is NOT a whole-template script. Legado
     # AnalyzeUrl.analyzeJs (:153-176) drops the JS value when URL text follows and `{{key}}` is evaluated afterwards (replaceKeyPageJs);
     # the App does the same (BookSourceEngine.legadoAnalyzeUrlRule: the tail text replaces `result`, then every `{{..}}` is evaluated with
     # key / page bound). Only `@js:` or a template that is `<js>..</js>` as a whole keeps the keyword out of this first pass.
+    template = join_address_lines(template)
     _template_low = template.strip().lower()
     js_vars = {
         "key": keyword,
@@ -10774,18 +11179,16 @@ def _build_url_with_options(template: str, keyword: str, page: int, runtime: Rul
     # Page segments belong to the URL only. Applying them to the complete
     # `url,{options}` string strips XML body tags such as <search>/<key>.
     raw = apply_legado_page_segments(raw, page).strip()
-    if app_profiles.current_app_profile().page_segment_in_post_body and isinstance(opts.get("body"), str):
-        # R156 (searchjs Q, App profile 1.1.2): Legado AnalyzeUrl.replaceKeyPageJs (:196-208) replaces `<a,b>` in the WHOLE rule,
+    if isinstance(opts.get("body"), str):
+        # R156 (searchjs Q): Legado AnalyzeUrl.replaceKeyPageJs (:196-208) replaces `<a,b>` in the WHOLE rule,
         # `,{options}` included, so `<,&page=2>` in a POST body is chosen by page. Comma segments only: an XML body keeps
         # `<search>` / `<key>` (BookSourceEngine.swift applies the same restriction).
         opts["body"] = apply_legado_page_segments(opts["body"], page, requires_comma=True)
     option_js = opts.get("js")
     if isinstance(option_js, str) and option_js.strip():
-        option_headers_hook = app_profiles.current_app_profile().js_option_java_url_header_map
-        if option_headers_hook:
-            # R159 (ganggou, 1.1.2 `js_option_java_url_header_map`): Legado AnalyzeUrl.analyzeUrl :218 / :246-249 runs the option js with the
-            # AnalyzeUrl itself as `java`, so `java.url` is the absolute request URL and `java.headerMap` the live request header map.
-            option_js = _option_js_java_url_prelude(legado_absolute_url(raw, runtime.base_url), _option_js_seed_headers(runtime, opts)) + option_js
+        # R159 (sample-h): Legado AnalyzeUrl.analyzeUrl :218 / :246-249 runs the option js with the
+        # AnalyzeUrl itself as `java`, so `java.url` is the absolute request URL and `java.headerMap` the live request header map.
+        option_js = _option_js_java_url_prelude(legado_absolute_url(raw, runtime.base_url), _option_js_seed_headers(runtime, opts)) + option_js
         try:
             evaluated_url = evaluate_js(
                 option_js,
@@ -10794,10 +11197,9 @@ def _build_url_with_options(template: str, keyword: str, page: int, runtime: Rul
                 extra_vars=js_vars,
             ).strip()
         finally:
-            if option_headers_hook:
-                header_state = _take_option_js_header_state(runtime)  # also after a script error: the writes made so far stay (live map)
-                if header_state is not None:
-                    opts["headers"] = _option_js_headers_from_state(runtime, header_state)
+            header_state = _take_option_js_header_state(runtime)  # also after a script error: the writes made so far stay (live map)
+            if header_state is not None:
+                opts["headers"] = _option_js_headers_from_state(runtime, header_state)
         if evaluated_url:
             raw = evaluated_url
     charset = opts.get("charset") if isinstance(opts.get("charset"), str) else None
@@ -10954,11 +11356,16 @@ def extract_explore_kinds_script(text: str) -> str | None:
     return None
 
 
+def explore_kinds_error() -> str:
+    """Why the category script of the last `build_first_explore_url` failed ("" when it did not)."""
+    return str(getattr(_thread_local, "explore_kinds_error", "") or "")
+
+
 def run_explore_kinds_script(explore_text: str, runtime: RuleRuntime) -> tuple[str | None, bool]:
     """BookSourceEngine+Flagship.resolveExploreCategories (32-94): run the category script with no book and input "".
 
-    Returns (generated text, failed). A script exception is not a validation failure in the App - it becomes an
-    unclickable `ERROR:` header, i.e. `发现规则为空` - so errors are captured here instead of reaching the stage sink.
+    Returns (generated text, failed). When the script throws, the App's category list is one unclickable `ERROR:` header and
+    BookSourceValidator.doCheckSource (:3001) files the source under `js失效`; `explore_kinds_error()` hands that message to the caller.
     Validator-polyfill gaps (`compat` entries) are forwarded to the stage's sink as warnings."""
     script = extract_explore_kinds_script(explore_text)
     if script is None:
@@ -10973,7 +11380,10 @@ def run_explore_kinds_script(explore_text: str, runtime: RuleRuntime) -> tuple[s
     finally:
         runtime.script_error_sink = outer_sink
         runtime.script_error = outer_error
-    failed = any(entry.get("kind") == "error" for entry in local_sink)
+    errors = [str(entry.get("message") or "") for entry in local_sink if entry.get("kind") == "error"]
+    failed = bool(errors)
+    if failed:
+        _thread_local.explore_kinds_error = errors[0] or "script error"
     if outer_sink is not None:
         outer_sink.extend(entry for entry in local_sink if entry.get("kind") == "compat")
     return generated, failed
@@ -11333,7 +11743,7 @@ def _wrap_complex_has_item(item: str) -> str:
 
 
 def _wrap_complex_has_arguments(selector: str) -> str:
-    """R159 (xs8): wrap every complex item of a `:has(...)` argument list in `:is()` (see `_wrap_complex_has_item`); nested `:has()` too."""
+    """R159 (sample-aa): wrap every complex item of a `:has(...)` argument list in `:is()` (see `_wrap_complex_has_item`); nested `:has()` too."""
     if ":has(" not in selector:
         return selector
     out: list[str] = []
@@ -11379,7 +11789,7 @@ def normalize_selector(selector: str) -> str:
     selector = selector.replace(":contains(", ":-soup-contains(")
     if "[" in selector:
         # R155 (R): Jsoup's QueryParser takes everything up to `]` as the raw value of `[attr=value]` (`div[style=text-indent: 2em;]`,
-        # sfacg's content rule); soupsieve only accepts an identifier or a quoted string there.
+        # sample-e's content rule); soupsieve only accepts an identifier or a quoted string there.
         selector = _JSOUP_UNQUOTED_ATTR_VALUE_RE.sub(_quote_jsoup_attribute_value, selector)
     selector = _wrap_complex_has_arguments(selector)
     if ":lt(" in selector or ":gt(" in selector or ":eq(" in selector:
@@ -11392,7 +11802,7 @@ _JSOUP_TEXT_REGEX_PSEUDO_RE = re.compile(r":(matchesOwn|matches)\(", re.IGNORECA
 
 
 def _jsoup_text_regex_pseudo_prepare(root: Any, selector: str) -> tuple[str, list[tuple[Any, str]]]:
-    """R158 (xs8): Jsoup `:matches(regex)` / `:matchesOwn(regex)` (Evaluator.Matches / MatchesOwn) test the element's text() / ownText() with
+    """R158 (sample-aa): Jsoup `:matches(regex)` / `:matchesOwn(regex)` (Evaluator.Matches / MatchesOwn) test the element's text() / ownText() with
     Pattern.find; the App passes the selector straight to SwiftSoup (CSSEngine.swift `select`, which implements both), while soupsieve reads
     `:matches` as an alias of `:is` and rejects the regex. Mark the matching elements with a synthetic attribute and replace the pseudo with
     `[marker]` (same technique as `_jsoup_regex_attr_prepare`); the caller strips the markers."""
@@ -11424,7 +11834,7 @@ def _jsoup_text_regex_pseudo_prepare(root: Any, selector: str) -> tuple[str, lis
             break
         raw = selector[found.end():i - 1]
         try:
-            pattern = re.compile(raw)
+            pattern = app_regex(raw)
         except re.error:
             out.append(selector[pos:i])
             pos = i
@@ -11450,7 +11860,7 @@ _JSOUP_REGEX_ATTR_START_RE = re.compile(r"\[\s*([A-Za-z_][-\w:.]*)\s*~=\s*")
 
 
 def _jsoup_sub_regex_attr_clauses(selector: str, rewrite: Callable[[str, str, str], str]) -> str:
-    """R159 (xs8 `a[href~=chapter[/_-]?list]`): replace every `[attr~=value]` clause with `rewrite(name, value, original_clause)`.
+    """R159 (sample-aa `a[href~=chapter[/_-]?list]`): replace every `[attr~=value]` clause with `rewrite(name, value, original_clause)`.
     Jsoup's QueryParser takes the clause with `chompBalanced('[', ']')`, so brackets INSIDE the value (a regex character class) nest, a backslash
     escapes the next character and a quoted value keeps its brackets; the old `[^\\]]*?` pattern ended the clause at the first `]` and left the
     selector broken (tocUrl stayed the book page)."""
@@ -11503,7 +11913,7 @@ def _jsoup_regex_attr_prepare(root: Any, selector: str) -> tuple[str, list[tuple
         if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
             raw = raw[1:-1]
         try:
-            pattern = re.compile(raw)
+            pattern = app_regex(raw)
         except re.error:
             return original
         counter[0] += 1
@@ -11541,6 +11951,8 @@ def css_extract(html: str, selector: str, attr: str | None, index: int | None, b
             elems = soup.select(_css_selector)
         finally:
             _jsoup_regex_attr_cleanup(_regex_marked)
+    except SourceValidationDeadlineExceeded:
+        raise
     except Exception as _swallowed:
         note_debug_error("css selector", _swallowed)
         return []
@@ -11595,7 +12007,7 @@ def _css_raw_attr_value(el: Any, attr: str, base_url: str) -> str:
         if isinstance(raw, list):
             raw = " ".join(str(item) for item in raw)
         raw = str(raw or "").strip()
-        return urljoin(base_url, raw) if raw else ""
+        return app_profiles.join_url(base_url, raw) if raw else ""
     value = el.get(attr, "")
     if isinstance(value, list):
         value = " ".join(str(item) for item in value)
@@ -11610,6 +12022,8 @@ def select_elements_json(selector: str, html: str, base_url: str) -> str:
             elems = soup.select(_css_selector)
         finally:
             _jsoup_regex_attr_cleanup(_regex_marked)
+    except SourceValidationDeadlineExceeded:
+        raise
     except Exception:
         elems = []
     if not elems and (selector or "").strip().lower() == "body":
@@ -11641,7 +12055,7 @@ def _element_row(el: Any, base_url: str) -> dict[str, str]:
         # Jsoup Element.attr(name) is the raw value (Legado / iOS semantics); only an explicit "abs:" resolves.
         row[attr_key] = attr_value
         if attr_key in URL_ATTRS:
-            row["abs:" + attr_key] = urljoin(base_url, attr_value)
+            row["abs:" + attr_key] = app_profiles.join_url(base_url, attr_value)
     return row
 
 
@@ -11722,284 +12136,83 @@ def html_to_xhtml(html: str) -> str:
     return xhtml
 
 
-_XPATH_FULL_DOCUMENT_MARKERS = ("<html", "<body", "<!doctype", "<?xml")
+def _lxml_jsoup_text(node: Any) -> str:
+    """`_jsoup_text` for an lxml element (Element.text(): blocks and `<br>` give a space, whitespace collapses)."""
+    pieces: list[str] = []
+
+    def space() -> None:
+        if pieces and not pieces[-1].endswith(" "):
+            pieces.append(" ")
+
+    def add(value: str | None) -> None:
+        normalized = _JSOUP_WHITESPACE_RE.sub(" ", value or "")
+        if normalized.startswith(" "):
+            space()
+            normalized = normalized.lstrip(" ")
+        if normalized:
+            pieces.append(normalized)
+
+    pending: list[tuple[Any, bool]] = [(node, False)]
+    while pending:
+        current, only_tail = pending.pop()
+        if not only_tail and isinstance(current.tag, str):
+            name = current.tag.lower()
+            if name == "br":
+                space()
+            elif name not in ("script", "style", "noscript", "template"):
+                if name in _JSOUP_BLOCK_TAGS:
+                    space()
+                add(current.text)
+                for child in reversed(current):
+                    pending.append((child, True))
+                    pending.append((child, False))
+        elif only_tail:
+            add(current.tail)
+    return "".join(pieces).strip(" ")
+
+
+def _lxml_markup(node: Any, outer: bool) -> str:
+    """`Element.outerHtml()` / `Element.html()`, written like the results of the CSS rules `@all` / `@html`."""
+    from lxml import etree
+
+    root = BeautifulSoup(etree.tostring(node, encoding="unicode", method="html", with_tail=False), "html.parser")
+    element = next((child for child in root.contents if getattr(child, "name", None)), None)
+    if element is None:
+        return ""
+    return _serialize_html(element) if outer else "".join(_serialize_html(child) for child in element.contents)
+
+
+def _lxml_list_item(node: Any) -> str:
+    """An element a list rule found, as the HTML its field rules read."""
+    from lxml import etree
+
+    item = node
+    if (item.tail or "").strip():
+        item = copy.copy(item)
+        item.tail = None
+    return etree.tostring(item, encoding="unicode", method="html")
+
+
+_XPATH_ENGINE = app_xpath.Engine(
+    text=_lxml_jsoup_text,
+    markup=_lxml_markup,
+    item=_lxml_list_item,
+    finds=lambda pattern, value: regex_find(app_regex(pattern), value) is not None,
+    css=lambda html, selector, attr: css_extract(html, selector, attr, None, ""),
+    xhtml=html_to_xhtml,
+    check=ensure_source_validation_time_remaining,
+)
 
 
 def xpath_extract(html: str, xpath: str, attr: str | None, base_url: str) -> list[str]:
-    """R156 (searchjs X): a list item is a bare HTML fragment and Legado evaluates its field rules with the ELEMENT as context
-    (AnalyzeByXPath.kt:12-21), so `/a/p[1]/text()` means `./a/p[1]`. Mirrors the App's `XPathEngine.select` single-slash fragment fallback: when a single-slash
-    path finds nothing in a fragment, it is evaluated again relative to the fragment's root element."""
-    results = _xpath_extract_document(html, xpath, attr, base_url)
-    if results:
-        return results
-    path = (xpath or "").strip()
-    head = (html or "").lstrip()[:2048].lower()
-    is_fragment = head.startswith("<") and not any(marker in head for marker in _XPATH_FULL_DOCUMENT_MARKERS)
-    if path.startswith("/") and not path.startswith("//") and is_fragment:
-        return _xpath_extract_document(html, "." + path, attr, base_url)
-    return results
-
-
-_JSOUPXPATH_STRING_OPERATORS = ("^=", "$=", "*=", "~=", "!~")
-_XPATH_EXSLT_RE_NAMESPACE = {"re": "http://exslt.org/regular-expressions"}
-_XPATH_OPERAND_NAME_CHARS = frozenset("_-:.@*/")
-
-
-def _xpath_quote_and_bracket_maps(text: str) -> tuple[dict[int, int], dict[int, int], dict[int, int]]:
-    """Quote pairs (end -> start), bracket pairs (close -> open) and (open -> close) of an XPath text; quoted text is never scanned."""
-    quote_start: dict[int, int] = {}
-    close_to_open: dict[int, int] = {}
-    open_to_close: dict[int, int] = {}
-    stack: list[int] = []
-    quote = ""
-    quote_at = 0
-    for index, char in enumerate(text):
-        if quote:
-            if char == quote:
-                quote_start[index] = quote_at
-                quote = ""
-            continue
-        if char in "'\"":
-            quote, quote_at = char, index
-        elif char in "([":
-            stack.append(index)
-        elif char in ")]" and stack:
-            opened = stack.pop()
-            close_to_open[index] = opened
-            open_to_close[opened] = index
-    return quote_start, close_to_open, open_to_close
-
-
-def _xpath_first_string_operator(text: str) -> tuple[int, str] | None:
-    quote = ""
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if quote:
-            if char == quote:
-                quote = ""
-        elif char in "'\"":
-            quote = char
-        elif text[index:index + 2] in _JSOUPXPATH_STRING_OPERATORS and (
-            text[index] != "*" or _xpath_star_equals_is_operator(text, index)
-        ):
-            return index, text[index:index + 2]
-        index += 1
-    return None
-
-
-_XPATH_OPERAND_KEYWORDS = frozenset(("and", "or", "div", "mod"))
-
-
-def _xpath_star_equals_is_operator(text: str, index: int) -> bool:
-    """`*=` is the contains operator only right after an operand (a name, a literal, `)` or `]`); after `[`, `(`, `,`, `/`, `@`, `|`, `=` or
-    a keyword the `*` is the wildcard name test (`li[*='x']`, `@*='x'`) and `=` the ordinary comparison."""
-    before = text[:index].rstrip()
-    if not before:
-        return False
-    last = before[-1]
-    if last in "'\")]":
-        return True
-    if last.isalnum() or last in "_-:.":
-        word = re.search(r"[A-Za-z0-9_.:-]*$", before)
-        return (word.group(0) if word else "") not in _XPATH_OPERAND_KEYWORDS
-    return False
-
-
-def _xpath_operand_start(text: str, end: int, quote_start: dict[int, int], close_to_open: dict[int, int]) -> int | None:
-    """Start index of the operand that ends right before `end` (whitespace skipped): a quoted literal, or a path / function-call expression
-    (name characters, balanced `(...)` / `[...]` groups)."""
-    index = end
-    while index > 0 and text[index - 1].isspace():
-        index -= 1
-    if index == 0:
-        return None
-    if text[index - 1] in "'\"":
-        return quote_start.get(index - 1)
-    start = index
-    while start > 0:
-        char = text[start - 1]
-        if char in ")]":
-            opened = close_to_open.get(start - 1)
-            if opened is None:
-                break
-            start = opened
-        elif char.isalnum() or char in _XPATH_OPERAND_NAME_CHARS:
-            start -= 1
-        else:
-            break
-    return start if start < index else None
-
-
-def _xpath_operand_end(text: str, begin: int, open_to_close: dict[int, int]) -> tuple[int, int] | None:
-    """(start, end) of the operand that begins at or after `begin` (whitespace skipped); `end` is exclusive."""
-    index = begin
-    while index < len(text) and text[index].isspace():
-        index += 1
-    if index >= len(text):
-        return None
-    start = index
-    if text[index] in "'\"":
-        closing = text.find(text[index], index + 1)
-        return (start, closing + 1) if closing >= 0 else None
-    while index < len(text):
-        char = text[index]
-        if char in "([":
-            closed = open_to_close.get(index)
-            if closed is None:
-                break
-            index = closed + 1
-        elif char.isalnum() or char in _XPATH_OPERAND_NAME_CHARS:
-            index += 1
-        else:
-            break
-    return (start, index) if index > start else None
-
-
-def _xpath_literal_is_valid_regex(pattern: str) -> bool:
+    """XPathEngine.select(from:xpath:attr:baseUrl:)."""
     try:
-        re.compile(pattern)
-        return True
-    except re.error:
-        return False
-
-
-def jsoupxpath_rewrite_string_operators(xpath: str) -> str:
-    """R159 (yamibo; 1.1.2 `xpath_string_operators`): JsoupXpath (the XPath engine Legado ships) adds the relational operators `a ^= b` (starts
-    with), `a $= b` (ends with), `a *= b` (contains), `a ~= b` (regex find) and `a !~ b` (regex does not find); both operands are compared as
-    their string value (`asString()`; an empty node-set is ""). A bare name is a CHILD element test (no `@`), so `li[class^=list]` compares two
-    empty strings and is true for every `li`. XPath 1.0 (lxml) rejects the operators, so each is rewritten to string functions with the same
-    operand semantics: `starts-with(string(L), string(R))`, `contains(..)`, `substring(..) = ..` for the suffix test and EXSLT `re:test(..)`
-    (the caller binds the `re` prefix, see `_XPATH_EXSLT_RE_NAMESPACE`). Quoted literals are left untouched; text without an operator is
-    returned as it is."""
-    text = xpath or ""
-    for _ in range(64):
-        found = _xpath_first_string_operator(text)
-        if found is None:
-            return text
-        position, operator = found
-        quote_start, close_to_open, open_to_close = _xpath_quote_and_bracket_maps(text)
-        left_start = _xpath_operand_start(text, position, quote_start, close_to_open)
-        right_span = _xpath_operand_end(text, position + 2, open_to_close)
-        if left_start is None or right_span is None:
-            return text  # not an operator position (malformed): leave it to the XPath engine
-        right_start, right_end = right_span
-        left_text = text[left_start:position].strip()
-        right_text = text[right_start:right_end]
-
-        def operand(value: str) -> str:
-            return value if value[:1] in "'\"" else "string(%s)" % value
-
-        left, right = operand(left_text), operand(right_text)
-        if operator == "^=":
-            replacement = "starts-with(%s, %s)" % (left, right)
-        elif operator == "*=":
-            replacement = "contains(%s, %s)" % (left, right)
-        elif operator == "$=":
-            replacement = "(substring(%s, string-length(%s) - string-length(%s) + 1) = %s)" % (left, left, right, right)
-        elif right[:1] in "'\"" and not _xpath_literal_is_valid_regex(right[1:-1]):
-            replacement = "false()"  # an invalid pattern never matches (neither `~=` nor `!~`), the evaluation does not throw
-        elif operator == "~=":
-            replacement = "re:test(%s, %s)" % (left, right)
-        else:
-            replacement = "not(re:test(%s, %s))" % (left, right)
-        text = text[:left_start] + replacement + text[right_end:]
-    return text
-
-
-def _xpath_extract_document(html: str, xpath: str, attr: str | None, base_url: str) -> list[str]:
-    """XPath 提取 — 与 Swift XPathEngine 双策略完全对齐：
-    策略1: HTML→XHTML + lxml.etree（对应 Foundation.XMLParser 严格 XML 路径）
-    策略2: lxml.html 降级（对应 SwiftSoup CSS 降级方向）
-    """
-    try:
-        from lxml import etree, html as lxml_html
+        found = app_xpath.select(html or "", xpath or "", attr, _XPATH_ENGINE)
+        return app_xpath.select_the_old_way(html or "", xpath or "", attr, _XPATH_ENGINE) if found is None else found
+    except SourceValidationDeadlineExceeded:
+        raise
     except Exception as _swallowed:
-        note_debug_error("xpath lxml import", _swallowed)
-        return []
-
-    xpath_namespaces: dict[str, str] | None = None
-    if app_profiles.current_app_profile().xpath_string_operators:
-        xpath = jsoupxpath_rewrite_string_operators(xpath)
-        if "re:test(" in xpath:
-            xpath_namespaces = _XPATH_EXSLT_RE_NAMESPACE
-
-    def extract_items(items: list) -> list[str]:
-        results: list[str] = []
-
-        def node_text(item: Any) -> str:
-            if hasattr(item, "text_content"):
-                return item.text_content()
-            if hasattr(item, "itertext"):
-                try:
-                    return "".join(item.itertext())
-                except Exception:
-                    return str(item)
-            return str(item)
-
-        def node_outer_html(item: Any) -> str:
-            if isinstance(item, str):
-                return item
-            try:
-                return etree.tostring(item, encoding="unicode", method="html")
-            except Exception:
-                return str(item)
-
-        def node_inner_html(item: Any) -> str:
-            if isinstance(item, str):
-                return item
-            try:
-                return "".join(etree.tostring(child, encoding="unicode", method="html") for child in item)
-            except Exception:
-                return str(item)
-
-        for item_index, item in enumerate(items):
-            if isinstance(item, str) and (getattr(item, "is_text", False) or getattr(item, "is_tail", False)):
-                # JsoupXpath 2.x text(): each direct child text node, whitespace
-                # normalised like Jsoup TextNode.text(); blank nodes are skipped.
-                text_node = re.sub(r"\s+", " ", str(item)).strip()
-                if text_node:
-                    results.append(text_node)
-                continue
-            if attr is None:
-                results.append(node_text(item))
-                continue
-            if attr in {"text", "owntext", "textnodes"}:
-                results.append(node_text(item))
-                continue
-            if attr in {"html", "innerhtml"}:
-                results.append(node_inner_html(item))
-                continue
-            if attr == "outerhtml":
-                results.append(node_outer_html(item))
-                continue
-            if hasattr(item, "get"):
-                value = item.get(attr)
-                if value:
-                    # Legado AnalyzeByXPath returns attribute text verbatim; only
-                    # AnalyzeRule.getString(isUrl = true) absolutises URLs.
-                    results.append(str(value))
-        return [x for x in results if x]
-
-    # 策略1：XHTML + lxml.etree（与 Swift Foundation.XMLParser 路径一致）
-    try:
-        xhtml = html_to_xhtml(html)
-        doc_xml = etree.fromstring(xhtml.encode("utf-8", errors="replace"))
-        items_xml = doc_xml.xpath(xpath, namespaces=xpath_namespaces)
-        results_xml = extract_items(items_xml)
-        if results_xml:
-            return results_xml
-    except Exception:
-        # Strategy 1 failing is expected (XHTML conversion); only a failure of strategy 2 below is reported.
-        pass
-
-    # 策略2：lxml.html 降级（与 Swift SwiftSoup CSS 降级方向一致）
-    try:
-        doc_html = lxml_html.fromstring(html)
-        items_html = doc_html.xpath(xpath, namespaces=xpath_namespaces)
-        return extract_items(items_html)
-    except Exception as _swallowed:
-        note_debug_error("xpath strategy 2 (html)", _swallowed)
+        note_debug_error("xpath", _swallowed)
         return []
 
 
@@ -12019,6 +12232,8 @@ def jsonpath_extract(content: str, path: str, preserve_objects: bool = False) ->
     try:
         expr = parse_jsonpath_expression(norm_path)
         matches = [m.value for m in expr.find(obj)]
+    except SourceValidationDeadlineExceeded:
+        raise
     except Exception as _swallowed:
         note_debug_error("jsonpath expression", _swallowed)
         return []
@@ -12407,17 +12622,92 @@ def substitute_rule_templates(rule: str, content: str, runtime: RuleRuntime, con
     return _LEGADO_RULE_TEMPLATE_PATTERN.sub(replace, text)
 
 
-def _legado_all_in_one_values(patterns: list[str], content: str) -> list[str]:
-    """Swift evaluateAllInOne: chained regexes (no DOTALL), whole matches."""
+def legado_variable(runtime: RuleRuntime, name: str) -> str:
+    """RuleContext.legadoVariable: "" for a name nobody stored."""
+    if name == "bookName" and runtime.book_name:
+        return runtime.book_name
+    if name == "title" and runtime.chapter_active and runtime.chapter_title:
+        return runtime.chapter_title
+    value = (runtime.variables or {}).get(name)
+    return "" if value is None else str(value)
+
+
+class _ScriptTemplates:
+    """R337: the `{{@rule}}` / `{{//xpath}}` / `@get:{name}` of the scripts in one rule.
+
+    They are evaluated when their script runs (an earlier segment may store the variable) against what the whole rule started with, and
+    written as data, so no page can add code. Until then a mark stands in for them: the other passes over the rule text must not see them."""
+
+    MARK = re.compile("\ue000([0-9]+)\ue001")
+
+    def __init__(self, content: str, content_type: str) -> None:
+        self.found: list[tuple[str, str, bool]] = []
+        self.content = content
+        self.content_type = content_type
+
+    def hide(self, kind: str, text: str, inside_literal: bool) -> str:
+        self.found.append((kind, text, inside_literal))
+        return f"\ue000{len(self.found) - 1}\ue001"
+
+    def fill(self, script: str, runtime: RuleRuntime) -> str:
+        def value(match: re.Match[str]) -> str:
+            at = int(match.group(1))
+            if at >= len(self.found):
+                return match.group(0)
+            kind, text, inside_literal = self.found[at]
+            if kind == "as it is":
+                return text
+            if kind == "variable":
+                result = legado_variable(runtime, text)
+            else:
+                result = evaluate_get_string(text, self.content, runtime, self.content_type)
+            return app_profiles.escaped_for_script_literal(result) if inside_literal else app_profiles.script_value_expression(result)
+
+        return self.MARK.sub(value, script)
+
+
+# `{{$.x}}` is not here: the App fills it in from the segment's own input.
+_SCRIPT_TEMPLATE_LEFT_ALONE = re.compile(r"\{\{(?!\s*\$[.\[])[\w\W]*?\}\}|@get:\{[^}]*\}", re.I)
+
+
+def hide_script_templates(rule: str, content: str, runtime: RuleRuntime, content_type: str) -> tuple[str, _ScriptTemplates | None]:
+    """The rule with every placeholder of its scripts hidden. A list rule (getElements) does not expand them at all, and those in a
+    comment or a regex literal stay what they are too, like every `{{js expression}}`: in a script the App cannot tell it from an object."""
+    if "{{" not in rule and "@get:{" not in rule.lower():
+        return rule, None
+    templates = _ScriptTemplates(content, content_type)
+    in_list_rule = getattr(runtime, "book_list_depth", 0) > 0
+
+    def hide(match: re.Match[str]) -> str:
+        whole = match.group(0)
+        script = match.group(1) if match.group(1) is not None else match.group(2)
+        replaced = script if in_list_rule else app_profiles.replace_script_templates(script, templates.hide)
+        cut = _split_js_rule_replace_suffix(replaced)
+        code_end = len(replaced) - len(cut[1]) - 2 if cut is not None else len(replaced)  # the `##` tail has its own expansion
+        code = _SCRIPT_TEMPLATE_LEFT_ALONE.sub(lambda left: templates.hide("as it is", left.group(0), False), replaced[:code_end])
+        replaced = code + replaced[code_end:]
+        return whole[:4] + replaced + whole[4 + len(script):]  # both `<js>` and `@js:` have four characters
+
+    hidden = _LEGADO_JS_PATTERN.sub(hide, rule)
+    return (hidden, templates) if templates.found else (rule, None)
+
+
+def _legado_all_in_one_values(patterns: list[str], content: str, groups_by_item: dict[str, list[str]] | None = None) -> list[str]:
+    """Swift evaluateAllInOne: chained regexes (no DOTALL), whole matches. A list rule also remembers the groups of every match."""
     source = content or ""
     for offset, pattern in enumerate(patterns):
+        note_regex_input(source, pattern, extracts=True)
         try:
-            regex = re.compile(pattern)
+            regex = app_regex(pattern)
         except re.error:
             return []
         if offset == len(patterns) - 1:
-            return [m.group(0) for m in regex.finditer(source) if m.group(0)]
-        joined = "".join(m.group(0) for m in regex.finditer(source))
+            found = [[m.group(0), *(group or "" for group in m.groups())] for m in regex_finditer(regex, source) if m.group(0)]
+            if groups_by_item is not None:
+                for groups in found:
+                    groups_by_item.setdefault(groups[0], groups)
+            return [groups[0] for groups in found]
+        joined = "".join(m.group(0) for m in regex_finditer(regex, source))
         if not joined:
             return []
         source = joined
@@ -12430,6 +12720,23 @@ def _legado_all_in_one_patterns(rule: str) -> list[str] | None:
         return None
     patterns = [part.strip() for part in text[1:].split("&&") if part.strip()]
     return patterns or None
+
+
+_ITEM_GROUP_RE = re.compile(r"\$(\d{1,2})")
+
+
+def _expand_item_groups(text: str, content: str, runtime: RuleRuntime) -> str | None:
+    """`$1` … in a field rule when `content` is an item of a `:regex` list (RuleEvaluator.expandTemplate / expandAllInOneGroups): the groups
+    of its match, "" for one it does not have; `$0` stays. None when there is nothing to fill in."""
+    groups = (runtime.all_in_one_groups or {}).get(content) if "$" in text else None
+    if groups is None or not any(int(number) for number in _ITEM_GROUP_RE.findall(text)):
+        return None
+
+    def fill(match: re.Match[str]) -> str:
+        number = int(match.group(1))
+        return match.group(0) if not number else groups[number] if number < len(groups) else ""
+
+    return _ITEM_GROUP_RE.sub(fill, text)
 
 
 def _legado_src_binding(src_content: str | None, js_input: str) -> dict[str, Any] | None:
@@ -12447,18 +12754,18 @@ def _evaluate_legado_js_segment(
     runtime: RuleRuntime,
     is_last: bool,
     src_content: str | None = None,
+    script_templates: "_ScriptTemplates | None" = None,
 ) -> list[str]:
-    # R155 (B): Legado SourceRule.makeUpRule (AnalyzeRule.kt:659-705) expands `@get:{key}` in EVERY rule mode, JS
-    # included (`'...&bookId=@get:{book}&...'` inside an `@js:` tail is the stored value before the script runs).
-    js_code = substitute_variable_references(code.strip(), runtime)
+    js_code = code.strip()
+    if script_templates is not None:
+        js_code = script_templates.fill(js_code, runtime)
     replace_suffix: str | None = None
-    if app_profiles.current_app_profile().js_rule_replace_suffix:
-        # R157 (js G5 enjing, 1.1.2): Legado SourceRule.makeUpRule (AnalyzeRule.kt:690-703) cuts `##regex##replacement` off EVERY
-        # rule mode, JS included, and getString applies it to the script result (a blank script before it is not run:
-        # `<js>##、##,</js>` only replaces in the previous result).
-        cut = _split_js_rule_replace_suffix(js_code)
-        if cut is not None:
-            js_code, replace_suffix = cut[0].strip(), cut[1]
+    # R157 (js G5 sample-ej): Legado SourceRule.makeUpRule (AnalyzeRule.kt:690-703) cuts `##regex##replacement` off EVERY
+    # rule mode, JS included, and getString applies it to the script result (a blank script before it is not run:
+    # `<js>##、##,</js>` only replaces in the previous result).
+    cut = _split_js_rule_replace_suffix(js_code)
+    if cut is not None:
+        js_code, replace_suffix = cut[0].strip(), substitute_variable_references(cut[1], runtime)
     json_tail = ""
     if is_at_js:
         # Readori compatibility: @js:…@json:… (Legado's @js: swallows the tail).
@@ -12473,7 +12780,9 @@ def _evaluate_legado_js_segment(
         if js_result is None and is_at_js:
             js_result = try_evaluate_fast_toc_item_js(js_code, js_input, runtime)
         if js_result is None:
-            js_result = evaluate_js(js_code, js_input, runtime, extra_vars=_legado_src_binding(src_content, js_input))
+            js_result = evaluate_js(
+                js_code, js_input, runtime, extra_vars=_legado_src_binding(src_content, js_input), final=is_last and not json_tail
+            )
     if replace_suffix is not None and replace_suffix.split("##", 1)[0]:
         js_result = legado_replace_regex(js_result or "", replace_suffix)
     if json_tail:
@@ -12483,6 +12792,50 @@ def _evaluate_legado_js_segment(
     if is_last and is_at_js:
         return js_result_to_list(js_result)
     return [js_result]
+
+
+def _evaluate_script_on_list(
+    code: str, is_at_js: bool, items: list[str], content: str, runtime: RuleRuntime, is_last: bool, script_templates: "_ScriptTemplates | None"
+) -> tuple[list[str], bool]:
+    """R340: a script after a selector in an address list rule; `result` is the list. (values, whether the script returned a list)."""
+    js_code = code.strip()
+    if script_templates is not None:
+        js_code = script_templates.fill(js_code, runtime)
+    suffix = ""
+    cut = _split_js_rule_replace_suffix(js_code)
+    if cut is not None:
+        js_code, suffix = cut[0].strip(), substitute_variable_references(cut[1], runtime)
+        if not js_code:
+            return [legado_replace_regex("\n".join(items), suffix)], False
+    json_tail = re.search(r"@json:", js_code, flags=re.I) if is_at_js else None
+    if json_tail and js_code[: json_tail.start()].strip() and js_code[json_tail.end():].strip():
+        json_rule, js_code = js_code[json_tail.end():].strip(), js_code[: json_tail.start()].strip()
+    else:
+        json_rule = ""
+    run = "__readoriListTailRun(" + json.dumps(js_code) + ")"
+    if not is_last or json_rule:
+        run = f"__readoriPlainObjectText({run})"
+    # A script that throws gives nothing and fails the rule (the error is recorded); it never falls back to the list it was given.
+    output = evaluate_js(
+        f"result = __readoriStringList(__readoriListItems);\n__readoriListTailFinish({run})", "\n".join(items), runtime,
+        extra_vars={"src": content, "__readoriListItems": items},
+    )
+    kind, _colon, text = output.removeprefix("__readoriTail:").partition(":")
+    if not output.startswith("__readoriTail:"):
+        return [], False
+    values = [str(value) for value in json.loads(text)] if kind == "arr" else [text]
+    if json_rule:
+        values = evaluate_rule(json_rule, "\n".join(values), runtime, "json")
+    return [legado_replace_regex(value, suffix) for value in values] if suffix else values, kind == "arr"
+
+
+def _segment_gives_a_list(text: str, literal_template: bool) -> bool:
+    """R340 (App producesList): a selector gives a list; a template, a variable or plain text gives one string."""
+    base = _LEGADO_PUT_PATTERN.sub("", text).split("##", 1)[0].strip()
+    low = base.lower()
+    if literal_template or not base or "{{" in base or "@get:{" in low:
+        return False
+    return "{$" in base or not low.startswith(("http://", "https://"))
 
 
 _JS_REGEX_KEYWORDS = frozenset(
@@ -12637,11 +12990,10 @@ def _split_js_rule_replace_suffix(code: str) -> tuple[str, str] | None:
 
 def _list_js_code(code: str) -> str:
     """App RuleEvaluator `.javascript` list case (:1826): the `##regex##replacement` tail of a JS list rule is cut off and the
-    replacement is not applied to a list (1.1.2, `js_rule_replace_suffix`)."""
-    if app_profiles.current_app_profile().js_rule_replace_suffix:
-        cut = _split_js_rule_replace_suffix(code)
-        if cut is not None:
-            return cut[0]
+    replacement is not applied to a list."""
+    cut = _split_js_rule_replace_suffix(code)
+    if cut is not None:
+        return cut[0]
     return code
 
 
@@ -12685,6 +13037,10 @@ def _app_segment_yields_empty_for_next_js(text: str, content_is_json: bool, list
         return False
     if looks_like_bare_jsonpath(base):
         return list_mode or content_is_json
+    if (
+        content_is_json and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", base)
+    ):
+        return True  # R334 / R186: `$.field` in Legado's JSON mode answers "" on a miss
     if low.startswith("@") and low[1:] in _APP_BARE_ATTRIBUTE_RULES:
         return list_mode
     if low in _APP_BARE_ATTRIBUTE_RULES or looks_like_css_selector(base):
@@ -12695,12 +13051,10 @@ def _app_segment_yields_empty_for_next_js(text: str, content_is_json: bool, list
 def _selector_miss_continues_into_js(
     segments: list[tuple[str, bool, bool]], offset: int, content_is_json: bool, list_mode: bool
 ) -> bool:
-    """R156 (tocContent D, App profile 1.1.2): Legado AnalyzeRule.getString / getStringList only `continue` on a null result, so the
+    """R156 (tocContent D): Legado AnalyzeRule.getString / getStringList only `continue` on a null result, so the
     JS segment after a segment that matched nothing still runs, with an empty input, when that segment answered "" / an empty list
     instead of null. Mirrors the App's `segmentYieldsEmptyStringForNextJavaScript` classification (`_app_segment_yields_empty_for_next_js`);
     a getString field of a list item (`_NON_URL_STRING_FIELD`) is evaluated with `list_mode` False."""
-    if not app_profiles.current_app_profile().json_miss_runs_following_js:
-        return False
     if offset + 1 >= len(segments) or not segments[offset + 1][1]:
         return False
     text, is_js, _is_at_js = segments[offset]
@@ -12717,13 +13071,16 @@ def _evaluate_legado_js_pipeline(
     runtime: RuleRuntime,
     content_type: str,
     string_mode: bool = False,
+    script_templates: "_ScriptTemplates | None" = None,
+    scripts_receive_list: bool = False,
 ) -> list[str]:
     """Swift RuleType.combine: each segment's output feeds the next.
 
     A JavaScript segment after another segment receives the previous result
     as one ``\\n``-joined string (AnalyzeRule.getString semantics). In
     getString mode every segment yields one joined string (Swift
-    evaluateRuleForString).
+    evaluateRuleForString). With `scripts_receive_list` it receives the list
+    of a selector before it as it is (`_evaluate_script_on_list`).
     """
     # Intermediate stages keep handing parseable JSON to the next stage; only
     # the last stage renders JSONPath objects as Legado getString text.
@@ -12735,7 +13092,7 @@ def _evaluate_legado_js_pipeline(
             previous_mode = set_legado_object_string_mode(object_mode and is_last)
             try:
                 if is_js:
-                    values = _evaluate_legado_js_segment(text, is_at_js, text_value, runtime, is_last, content)
+                    values = _evaluate_legado_js_segment(text, is_at_js, text_value, runtime, is_last, content, script_templates)
                 else:
                     if offset == 0:
                         item_type = content_type
@@ -12755,13 +13112,18 @@ def _evaluate_legado_js_pipeline(
             text_value = "\n".join(values)
         return [text_value]
     current = [content]
+    current_is_list = False
     for offset, (text, is_js, is_at_js) in enumerate(segments):
         is_last = offset == len(segments) - 1
         previous_mode = set_legado_object_string_mode(object_mode and is_last)
         try:
-            if is_js:
+            if is_js and scripts_receive_list and current_is_list:
+                current, current_is_list = _evaluate_script_on_list(
+                    text, is_at_js, [] if current == [""] else current, content, runtime, is_last, script_templates
+                )
+            elif is_js:
                 js_input = content if offset == 0 else "\n".join(current)
-                current = _evaluate_legado_js_segment(text, is_at_js, js_input, runtime, is_last, content)
+                current = _evaluate_legado_js_segment(text, is_at_js, js_input, runtime, is_last, content, script_templates)
             else:
                 next_values: list[str] = []
                 for item in current:
@@ -12776,6 +13138,7 @@ def _evaluate_legado_js_pipeline(
                     else:
                         next_values.extend(evaluate_rule(text, item, runtime, item_type))
                 current = next_values
+                current_is_list = scripts_receive_list and _segment_gives_a_list(text, literal_flags[offset])
         finally:
             set_legado_object_string_mode(previous_mode)
         if not current:
@@ -12821,7 +13184,14 @@ def _evaluate_legado_source_rule(
     if split is not None:
         base, chain = split
         base = base.strip()
-        if not base:
+        filled = _expand_item_groups(base, content, runtime)
+        if filled is not None:
+            # makeUpRule fills the groups in first and splits at `##` afterwards
+            base, chain = _split_expanded_rule(filled + "##" + chain)
+            if not base and not chain.split("##", 1)[0]:
+                return []
+            base_values = [base or content]
+        elif not base:
             base_values = [content]
         elif literal_template:
             base_values = [_literal_template_with_result(base, content)]
@@ -12833,10 +13203,23 @@ def _evaluate_legado_source_rule(
             return [legado_replace_regex("\n".join(base_values), chain)] if base_values else []
         return [legado_replace_regex(value, chain) for value in base_values]
 
+    filled = _expand_item_groups(t, content, runtime)
+    if filled is not None:
+        base, chain = _split_expanded_rule(filled)
+        if "##" not in filled:
+            return [filled] if filled else []
+        if not base and not chain.split("##", 1)[0]:
+            return []
+        return [legado_replace_regex(base or content, chain)]
     if literal_template:
         t = _literal_template_with_result(t, content)
         return [t] if t else []
     return _evaluate_rule_sequence(t, content, runtime, content_type)
+
+
+def _split_expanded_rule(text: str) -> tuple[str, str]:
+    base, _mark, chain = text.partition("##")
+    return base.strip(), chain
 
 
 def _literal_template_with_result(text: str, content: str) -> str:
@@ -12863,7 +13246,7 @@ def legado_absolute_url(relative_path: str, base_url: str) -> str:
     if lower.startswith("javascript"):
         return ""
     try:
-        return urljoin(base_text, relative)
+        return app_profiles.join_url(base_text, relative)
     except Exception:
         return relative
 
@@ -12908,6 +13291,7 @@ def legado_get_string(
     once, JSONPath objects rendered as ``{k=v}``; optional HTML unescape."""
     if not (rule or "").strip():
         return ""
+    note_rule_input(content or "")  # `java.getString` in a list rule is a field rule all the same
     previous_mode = set_legado_object_string_mode(True)
     try:
         values = evaluate_rule(rule, content, runtime, content_type, string_mode=True)
@@ -12925,16 +13309,27 @@ def evaluate_rule(
     runtime: RuleRuntime,
     content_type: str = "html",
     string_mode: bool = False,
+    scripts_receive_list: bool = False,
 ) -> list[str]:
+    """`scripts_receive_list` (R340): an address list rule (nextTocUrl / nextContentUrl / downloadUrls). It counts for the scripts of this rule
+    only, not for the rules those scripts or templates run."""
     raw_rule = rule or ""
     # R156 (searchjs A / tocContent JS##): Legado SourceRule.makeUpRule (AnalyzeRule.kt:708-719) cuts `##regex##replacement` off
     # EVERY source rule - JS included - and applies it to the result: `@js:code##regex##to`. The validator used to hand the
     # whole text to the JS engine ("invalid first character of private name").
+    if not getattr(runtime, "book_list_depth", 0):
+        note_rule_input(content or "")
+    if runtime.all_in_one_groups and raw_rule.lstrip()[:4].lower() in ("@js:", "<js>"):
+        # A script that starts the rule gets the item, so its `$1` are filled in too (expandAllInOneGroups).
+        raw_rule = _LEGADO_JS_PATTERN.sub(
+            lambda match: (_expand_item_groups(match.group(0), content, runtime) or match.group(0)) if match.start() == len(raw_rule) - len(raw_rule.lstrip())
+            else match.group(0), raw_rule)
+    raw_rule, script_templates = hide_script_templates(raw_rule, content, runtime, content_type)
     _js_start = re.search(r"@js:", raw_rule, re.I)
-    if _js_start is not None and "##" in raw_rule[_js_start.end():]:
-        _js_replace = _split_top_level_replace(raw_rule[_js_start.end():])
+    if script_templates is None and _js_start is not None and "##" in raw_rule[_js_start.end():]:
+        _js_replace = _split_js_rule_replace_suffix(raw_rule[_js_start.end():])
         if _js_replace is not None and _js_replace[0].strip():
-            _js_values = evaluate_rule(raw_rule[:_js_start.end()] + _js_replace[0], content, runtime, content_type, string_mode)
+            _js_values = evaluate_rule(raw_rule[:_js_start.end()] + _js_replace[0], content, runtime, content_type, string_mode, scripts_receive_list)
             if not _js_values:
                 return []
             if string_mode:
@@ -12945,14 +13340,19 @@ def evaluate_rule(
     _json_prefix = re.match(r"\s*@json:", raw_rule, re.I)
     if _json_prefix is not None and is_literal_json_template_rule(raw_rule[_json_prefix.end():]):
         raw_rule = raw_rule[_json_prefix.end():]
-    literal_json_template = is_literal_json_template_rule(raw_rule)
     raw_segments = _split_legado_js_segments(raw_rule.strip())
+    # R340 (AnalyzeByJSonPath.getString): `$.a&&{$.b}` is split at `&&` / `||` / `%%` first and every part filled in on its own.
+    split_first = "{{" not in raw_rule and any(
+        not is_js and contains_json_placeholder(text) and _first_rule_sequence(text.split("##", 1)[0]) is not None
+        for text, is_js, _is_at_js in raw_segments
+    )
+    literal_json_template = is_literal_json_template_rule(raw_rule) and not split_first
     # Legado makeUpRule / RuleEvaluator resolves JSONPath-shaped placeholders
     # against the current item before generic {{...}} JavaScript/template
     # expansion. Doing this after resolve_template causes multi-placeholder
     # strings such as "{{$.source}} {{$.last_chapter_title}}" to be consumed as
     # invalid JS expressions and collapse to an empty rule.
-    rule = substitute_json_placeholders(raw_rule, content)
+    rule = raw_rule if split_first else substitute_json_placeholders(raw_rule, content)
     rule = substitute_rule_templates(rule, content, runtime, content_type)
     rule = resolve_template(rule, runtime, rule_template=True, input_text=content)
     rule = substitute_makeup_rule_templates(rule, content, runtime, content_type)
@@ -12973,14 +13373,23 @@ def evaluate_rule(
     else:
         literal_flags = [False] * len(segments)
     has_js = any(is_js for _text, is_js, _at in segments)
+    if script_templates is not None:
+        if len(segments) > 1 and segments[0][0] in ("+", "-"):
+            segments, literal_flags = segments[1:], literal_flags[1:]  # the list prefix of a rule that is not a list
+        if len(segments) == 1:
+            code, _is_js, is_at_js = segments[0]
+            values = _evaluate_legado_js_segment(code, is_at_js, content, runtime, True, content, script_templates)
+            return values if is_at_js or not values or _split_js_rule_replace_suffix(code) is not None else js_result_to_list(values[0])
+        return _evaluate_legado_js_pipeline(
+            segments, literal_flags, content, runtime, content_type, string_mode, script_templates, scripts_receive_list
+        )
     if (
         has_js
         and len(segments) == 1
         and not stripped.startswith("+")
-        and app_profiles.current_app_profile().js_rule_replace_suffix
         and _split_js_rule_replace_suffix(segments[0][0]) is not None
     ):
-        # R157 (js G5, 1.1.2): a lone `@js:` / `<js>` rule with a `##regex##replacement` suffix goes through the segment pipeline,
+        # R157 (js G5): a lone `@js:` / `<js>` rule with a `##regex##replacement` suffix goes through the segment pipeline,
         # which cuts the suffix off and applies it to the script result.
         return _evaluate_legado_js_pipeline(segments, literal_flags, content, runtime, content_type, string_mode)
     if has_js and (len(segments) == 1 or stripped.startswith("+")):
@@ -12988,7 +13397,9 @@ def evaluate_rule(
         # dedicated fast paths.
         return evaluate_single_rule(rule, content, runtime, content_type)
     if len(segments) > 1:
-        return _evaluate_legado_js_pipeline(segments, literal_flags, content, runtime, content_type, string_mode)
+        return _evaluate_legado_js_pipeline(
+            segments, literal_flags, content, runtime, content_type, string_mode, scripts_receive_list=scripts_receive_list
+        )
     return _evaluate_legado_source_rule(stripped, content, runtime, content_type, literal_flags[0], string_mode)
 
 
@@ -13026,6 +13437,22 @@ def is_legado_json_text(content: str) -> bool:
     return (t.startswith("{") and t.endswith("}")) or (t.startswith("[") and t.endswith("]"))
 
 
+def store_put_variable(runtime: RuleRuntime, name: str, value: str) -> None:
+    """R337, RuleContext.putRuleVariableOnBook: a value a detail rule puts goes on with the book to the table of contents and the text, unless
+    it is too long or the book already carries too much. Then it only lasts as long as the detail page (`put_not_kept`)."""
+    variables = runtime.variables = runtime.variables if runtime.variables is not None else {}
+    variables[name] = value
+    if runtime.rule_put_names is not None:
+        runtime.rule_put_names.add(name)
+    if runtime.put_not_kept is None:
+        return
+    kept = app_profiles.utf16_length(value) < app_profiles.APP_PUT_VALUE_LIMIT and app_profiles.APP_PUT_TOTAL_LIMIT >= sum(
+        app_profiles.utf16_length(key) + app_profiles.utf16_length(str(stored))
+        for key, stored in variables.items() if key not in runtime.put_not_kept and not key.startswith("__") or key == name
+    )
+    (runtime.put_not_kept.discard if kept else runtime.put_not_kept.add)(name)
+
+
 def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_type: str = "html") -> list[str]:
     t = rule.strip()
     # A rule that carries `@get:{key}` is a makeUpRule template (RuleType `.template`): its substituted text is the
@@ -13046,7 +13473,7 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
         if js_match:
             js_code = js_match.group(1).strip()
             tail = js_match.group(2).strip()
-            js_result = evaluate_js(js_code, content, runtime)
+            js_result = evaluate_js(js_code, content, runtime, final=not tail)
             if tail:
                 return evaluate_rule(tail, js_result, runtime, "json" if is_json_content(js_result) or extract_json(js_result) else content_type)
             return js_result_to_list(js_result)
@@ -13066,7 +13493,7 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
                 for item in base_results:
                     js_result = try_evaluate_fast_java_aes(js_code, item)
                     if js_result is None:
-                        js_result = evaluate_js(js_code, item, runtime, extra_vars=_legado_src_binding(content, item))
+                        js_result = evaluate_js(js_code, item, runtime, extra_vars=_legado_src_binding(content, item), final=not after_js)
                     if js_result:
                         if after_js:
                             out.extend(evaluate_rule(after_js, js_result, runtime, content_type))
@@ -13074,10 +13501,10 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
                             out.append(js_result)
                 return out
             else:
-                return js_result_to_list(evaluate_js(js_code, content, runtime))
+                return js_result_to_list(evaluate_js(js_code, content, runtime, final=True))
 
     if t.lower().startswith("+<js>") and t.lower().endswith("</js>"):
-        return js_result_to_list(evaluate_js(t[5:-5], content, runtime))
+        return js_result_to_list(evaluate_js(t[5:-5], content, runtime, final=True))
 
     low = t.lower()
     if low.startswith("+@js:"):
@@ -13089,7 +13516,7 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
             intermediate = evaluate_js(js_part, content, runtime)
             return evaluate_rule(tail, intermediate, runtime, "json")
         fast = try_evaluate_fast_toc_item_js(body, content, runtime)
-        return js_result_to_list(fast if fast is not None else evaluate_js(body, content, runtime))
+        return js_result_to_list(fast if fast is not None else evaluate_js(body, content, runtime, final=True))
     if low.startswith("@js:"):
         body = t[4:]
         at_json = re.search(r"@json:", body, flags=re.I)
@@ -13099,7 +13526,7 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
             intermediate = evaluate_js(js_part, content, runtime)
             return evaluate_rule(tail, intermediate, runtime, "json")
         fast = try_evaluate_fast_toc_item_js(body, content, runtime)
-        return js_result_to_list(fast if fast is not None else evaluate_js(body, content, runtime))
+        return js_result_to_list(fast if fast is not None else evaluate_js(body, content, runtime, final=True))
 
     if "@js:" in low and not low.startswith("@js:"):
         idx = low.index("@js:")
@@ -13110,7 +13537,7 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
         for item in intermediate:
             js_result = try_evaluate_fast_java_aes(js_tail, item)
             if js_result is None:
-                js_result = evaluate_js(js_tail, item, runtime, extra_vars=_legado_src_binding(content, item))
+                js_result = evaluate_js(js_tail, item, runtime, extra_vars=_legado_src_binding(content, item), final=True)
             out.extend(js_result_to_list(js_result))
         return out
 
@@ -13131,17 +13558,20 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
                 return value[1:-1]
             return value
 
+        def put(name: str, subrule: str) -> str:
+            # R337, AnalyzeRule.putRule: the value is getString(rule) - every match, one per line, `##` once, entities decoded.
+            values = evaluate_rule(normalize_put_subrule(subrule), content, runtime, content_type, string_mode=True)
+            value = legado_get_string_unescape("\n".join(str(item or "") for item in values))
+            store_put_variable(runtime, name, value)
+            return value
+
         if ":" in body:
             if body.lstrip().startswith(("{", "'\"", '"')):
                 try:
                     parsed = json.loads("{" + body + "}")
                     out: list[str] = []
                     for key, subrule in parsed.items():
-                        values = evaluate_rule(normalize_put_subrule(str(subrule)), content, runtime, content_type)
-                        value = values[0] if values else ""
-                        runtime.variables = runtime.variables or {}
-                        runtime.variables[key] = value
-                        out.append(value)
+                        out.append(put(key, str(subrule)))
                     return out
                 except Exception as _swallowed:
                     note_debug_error("rule @put", _swallowed)
@@ -13149,23 +13579,13 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
             pairs = [part.strip() for part in body.split(",") if part.strip()]
             if len(pairs) > 1 and all(":" in part for part in pairs):
                 out: list[str] = []
-                runtime.variables = runtime.variables or {}
                 for part in pairs:
                     key, subrule = part.split(":", 1)
-                    key = key.strip().strip("'\"")
-                    values = evaluate_rule(normalize_put_subrule(subrule), content, runtime, content_type)
-                    value = values[0] if values else ""
-                    runtime.variables[key] = value
-                    out.append(value)
+                    out.append(put(key.strip().strip("'\""), subrule))
                 return [value for value in out if value]
-            key, subrule = body.split(":", 1)
-            values = evaluate_rule(normalize_put_subrule(subrule), content, runtime, content_type)
-            value = values[0] if values else ""
-            runtime.variables = runtime.variables or {}
-            runtime.variables[key] = value
+            value = put(*body.split(":", 1))
             return [value] if value else []
-        runtime.variables = runtime.variables or {}
-        runtime.variables[body] = content
+        store_put_variable(runtime, body, content)
         return [content]
 
     if t.startswith("@") and not t.startswith("@@"):
@@ -13278,7 +13698,7 @@ def evaluate_single_rule(rule: str, content: str, runtime: RuleRuntime, content_
     if t.lower() in bare_attrs:
         return _evaluate_bare_html_attribute(content, t, runtime)
 
-    # R158 (huarenv5): Legado Default mode on non-JSON content hands EVERY remaining rule to AnalyzeByJSoup (App RuleType.parseSingle:
+    # R158 (sample-r): Legado Default mode on non-JSON content hands EVERY remaining rule to AnalyzeByJSoup (App RuleType.parseSingle:
     # "标签白名单只是快速通道，不再是 CSS 的门槛"; `.contentDependent(json:, css:)`), so `title@ownText` is `select("title")` + ownText even
     # though `title` is not in the tag fast-path list. Only `@` chains are routed here; the first / middle segments are selectors.
     if "@" in t and not t.startswith("@") and not is_json_content(content):
@@ -13428,7 +13848,7 @@ def parse_css_chain_part(
     if len(fields) > 1 and fields[0] in {"class", "tag", "id", "text"}:
         return (fields[0], fields[1]), selection
 
-    # R158 (huarenv5): a chain segment is always a Jsoup `select(segment)` (AnalyzeByJSoup.getResultList: only the LAST `@` segment is a
+    # R158 (sample-r): a chain segment is always a Jsoup `select(segment)` (AnalyzeByJSoup.getResultList: only the LAST `@` segment is a
     # result name; App `RuleType.isSelectorLikeSegment` is only asked about the last one). `parse_css_rule` pops a trailing
     # attribute-named part as the result attribute, which turned a lone `title` / `name` / `content` segment into `*` plus an attribute.
     if "@" not in text and re.fullmatch(r"[A-Za-z][\w-]*", text) and (text.lower() in _CSS_RESULT_ATTRIBUTE_WORDS or text.lower().startswith("data-")):
@@ -13451,7 +13871,8 @@ def _css_element_has_class(element: Any, wanted_casefolded: str) -> bool:
 
     A class name that itself contains whitespace (`class.a b c`) is compared with the WHOLE `class` attribute
     (case-insensitive equality); a single-token name matches any whitespace separated token. It is never split into
-    several tokens that must all be present. SwiftSoup's source is not available offline; this follows Jsoup's
+    several tokens that must all be present. SwiftSoup answers an empty list for such a name (R334,
+    `class_rule_with_spaces_finds_nothing`; the App works around it from R333 on); this follows Jsoup's
     `hasClass` (equal length -> `equalsIgnoreCase(classAttr)`, otherwise whitespace-delimited region scan). BeautifulSoup
     keeps `class` as a token list, so the attribute is rebuilt with single spaces (irregular whitespace inside the
     original attribute is therefore treated as a single space)."""
@@ -13693,7 +14114,7 @@ def _extract_css_values(elems: list[Any], attr: str | None, base_url: str) -> li
                 if isinstance(raw_value, list):
                     raw_value = " ".join(str(item) for item in raw_value)
                 raw_value = str(raw_value or "").strip()
-                value = urljoin(base_url, raw_value) if raw_value else ""
+                value = app_profiles.join_url(base_url, raw_value) if raw_value else ""
             else:
                 value = el.get(attr_name, "")
             if isinstance(value, list):
@@ -13751,13 +14172,11 @@ def _xml_element_strings() -> set[str]:
 
 
 def _css_content_is_xml_prefixed(content: str) -> bool:
-    """R159 G3 (1.1.2 `xml_prefix_uses_xml_parser`; asmregg): Legado AnalyzeByJSoup.kt:25-38 parses content whose raw string starts with `<?xml`
+    """R159 G3 (sample-aj): Legado AnalyzeByJSoup.kt:25-38 parses content whose raw string starts with `<?xml`
     (case-insensitive, NO whitespace / BOM trimming, :31) with Jsoup's XML parser, so RSS `<link>url</link>` keeps its text. An item taken out of
     such a document stays an Element of the XML document in Legado; the validator passes items around as plain outerHtml strings (what a JS /
     regex `result` sees), so the strings produced from an XML document are remembered out of band (`_note_xml_element_strings`) and parsed as XML
     again when a field rule evaluates them."""
-    if not app_profiles.current_app_profile().xml_prefix_uses_xml_parser:
-        return False
     text = content or ""
     if text[:5].lower() == "<?xml":
         return True
@@ -13952,25 +14371,28 @@ def evaluate_explicit_css_rule(rule: str, content: str, runtime: RuleRuntime, at
     return css_extract(content, selector or "*", attr, None, runtime.base_url)
 
 
+def _xpath_attribute_sign(text: str) -> int:
+    """RuleType.findXPathAttrSeparator: the last `@` outside brackets and quotes with only a name behind it."""
+    found, depth, quote = -1, 0, ""
+    for at, char in enumerate(text):
+        if char in "'\"" and quote in ("", char):
+            quote = "" if quote else char
+        elif quote:
+            continue
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(0, depth - 1)
+        elif char == "@" and not depth and text[at + 1:].strip() and not re.search(r"[/\[\](]", text[at + 1:]):
+            found = at
+    return found
+
+
 def evaluate_xpath_rule(rule: str, content: str, runtime: RuleRuntime, content_type: str) -> list[str]:
     text = rule.strip()
-    attr_match = re.search(r"/@([A-Za-z_:][-A-Za-z0-9_:.]*)$", text)
-    if attr_match:
-        path = text[: attr_match.start()]
-        # R156 (tocContent B): `//@href` leaves the remainder "/" (and `//div//@href` leaves "//div/"): the attribute of
-        # EVERY element (descendant axis) - Swift parseXPathRule keeps `//` + the attribute (`XPathEngine.select`).
-        if path == "/":
-            path = "//*"
-        elif path.endswith("/"):
-            # R157 (tocContent G): `a//@href` is `a/descendant-or-self::node()/@href`; the element ITSELF is included
-            # (`a//*` skipped it, so the `<a href>` of a link list was never read). App XPathEngine includes self.
-            path += "descendant-or-self::*"
-        return xpath_extract(content, path, attr_match.group(1), runtime.base_url)
-    if "@" in text and not text.startswith("/"):
-        path, attr = text.rsplit("@", 1)
-        if "/" not in attr and "[" not in attr:
-            return xpath_extract(content, path, attr or None, runtime.base_url)
-    return xpath_extract(content, text, None, runtime.base_url)
+    sign = _xpath_attribute_sign(text)
+    path, attr = (text[:sign], text[sign + 1:]) if sign >= 0 else (text, None)
+    return xpath_extract(content, path, attr, runtime.base_url)
 
 
 _LEGADO_STRING_STATE = threading.local()
@@ -14069,7 +14491,7 @@ def legado_get_string_json_values(matches: list[Any], indefinite: bool) -> list[
 
 
 def evaluate_json_whole_value(rule: str, content: str) -> str:
-    """R158 (G6, 1.1.2 `js_get_element_json_whole_value`): Legado AnalyzeRule.getElement in JSON mode -> AnalyzeByJSonPath.getObject (`ctx.read(rule)`): the WHOLE JSONPath
+    """R158 (G6): Legado AnalyzeRule.getElement in JSON mode -> AnalyzeByJSonPath.getObject (`ctx.read(rule)`): the WHOLE JSONPath
     value as JSON text, not the rows a list rule flattens. A definite path (`$.data.list`) answers its value (the whole array); an indefinite path
     (wildcard, deep scan, filter, slice, union) answers the array of every hit. Empty text when nothing matches (App
     `JSONPathEngine.selectWholeValueJSON`, `JSEngine` getJSONValue_raw)."""
@@ -14123,12 +14545,11 @@ def evaluate_json_rule(rule: str, content: str, runtime: RuleRuntime) -> list[st
     if path and not path.startswith(("$", "[")):
         if (
             path.startswith(".")
-            and app_profiles.current_app_profile().json_leading_dot_deep_scan
             and (path.startswith(("..", ".[")) or path in {".", ".*"})
         ):
-            # R155b (P3-3), App profile 1.1.2: JSONPathEngine.normalizePath deep-scans a single leading `.` only; `..x`, `.[`,
+            # R155b (P3-3): JSONPathEngine.normalizePath deep-scans a single leading `.` only; `..x`, `.[`,
             # `.` and `.*` keep their own meaning (same exclusions as evaluate_json_object_list). Every other
-            # path (and the whole of 1.1.1) keeps the Jayway `"$." + path`.
+            # path keeps the Jayway `"$." + path`.
             path = "$" + path
         else:
             path = "$." + path
@@ -14355,7 +14776,7 @@ def _matches_legado_jsonpath_filter(item: Any, expression: str) -> bool:
         if "s" in flag_text.lower(): flags |= re.DOTALL
         if "x" in flag_text.lower(): flags |= re.VERBOSE
         try:
-            return re.search(pattern.replace(r"\/", "/"), _java_collection_string(value), flags) is not None
+            return regex_search(re.compile(pattern.replace(r"\/", "/"), flags), _java_collection_string(value)) is not None
         except re.error:
             return False
 
@@ -14463,7 +14884,7 @@ def _has_invalid_legado_jsonpath_collection_operand(item: Any, expression: str) 
 
 
 def _evaluate_jsonpath_deep_scan_filter(root: Any, scan_root_path: str, expression: str, tail: str) -> list[Any]:
-    """R158 G5 (1.1.2 `jsonpath_deep_scan_filter`; jjwxc `$..[?(@.novelName)]`): Jayway `$..[?(filter)]` walks the document in pre-order and
+    """R158 G5 (sample-a `$..[?(@.novelName)]`): Jayway `$..[?(filter)]` walks the document in pre-order and
     every OBJECT node that passes the filter is a result (a list is only reported when the filter passes on the list itself, which a
     property filter never does). `scan_root_path` is what precedes `..` (`$` for the whole document). The invalid base `$..` made this
     return nothing before."""
@@ -14504,7 +14925,7 @@ def evaluate_legado_jsonpath_filter(root: Any, path: str) -> list[Any] | None:
     if match is None:
         return None
     base_path, expression, tail = match.groups()
-    if app_profiles.current_app_profile().jsonpath_deep_scan_filter and base_path.endswith(".."):
+    if base_path.endswith(".."):
         return _evaluate_jsonpath_deep_scan_filter(root, base_path[:-2] or "$", expression, tail)
     try:
         base_matches = [item.value for item in parse_jsonpath_expression(base_path).find(root)]
@@ -14547,6 +14968,30 @@ def is_json_content(content: str) -> bool:
     return t.startswith("{") or t.startswith("[")
 
 
+_SCRIPT_TEXT_STAYS_WHOLE: "contextvars.ContextVar[bool]" = contextvars.ContextVar("readori_script_text_stays_whole", default=False)
+
+
+def address_rule_values(rule: str, content: str, runtime: RuleRuntime, content_type: str) -> list[str]:
+    """The values of a bookUrl / tocUrl / chapterUrl rule. JSEngine.evaluateToArray: a string a script returns is one value, however many
+    lines it has, and RuleContext.absoluteRuleUrl then drops the line breaks. (nextContentUrl and the lists do go line by line.)"""
+    token = _SCRIPT_TEXT_STAYS_WHOLE.set(True)
+    try:
+        values = evaluate_rule(rule, content, runtime, content_type)
+    finally:
+        _SCRIPT_TEXT_STAYS_WHOLE.reset(token)
+    return [without_address_line_breaks(value) for value in values]
+
+
+def without_address_line_breaks(value: str) -> str:
+    """UrlWithOptions.removingAddressLineBreaks: line breaks and tabs in the address go, those in its `,{options}` stay."""
+    if not re.search(r"[\r\n\t]", value or "") or value.lstrip().startswith("data:"):
+        return value
+    address, options = parse_url_options(value)
+    start = value.find(address) if options else -1
+    end = len(value) if start < 0 else start + len(address)
+    return re.sub(r"[\r\n\t]", "", value[:end]) + value[end:]
+
+
 def js_result_to_list(result: str) -> list[str]:
     text = (result or "").strip()
     if not text:
@@ -14562,7 +15007,7 @@ def js_result_to_list(result: str) -> list[str]:
         pass
     if re.match(r"^https?://[\s\S]*,\s*\{[\s\S]*\}\s*$", text, flags=re.I):
         return [text]
-    if "\n" in text:
+    if "\n" in text and not _SCRIPT_TEXT_STAYS_WHOLE.get():
         return [x.strip() for x in text.splitlines() if x.strip()]
     return [text]
 
@@ -14654,7 +15099,10 @@ def try_evaluate_fast_toc_item_js(js_code: str, input_text: str, runtime: RuleRu
             "method": "POST",
             "body": json.dumps(body, ensure_ascii=False, separators=(",", ":")),
         }
-        return "https://novel.html5.qq.com/be-api/content/ads-read," + json.dumps(option, ensure_ascii=False, separators=(",", ":"))
+        endpoint = re.search(r"https?://[^\s'\"`,]+/ads-read", js_code)
+        if endpoint is None:
+            return None
+        return endpoint.group(0) + "," + json.dumps(option, ensure_ascii=False, separators=(",", ":"))
     return None
 
 
@@ -14662,44 +15110,15 @@ def regex_extract(pattern: str, group: int, content: str) -> list[str]:
     if not pattern:
         return [content]
     try:
-        regex = re.compile(pattern, re.S)
+        regex = app_regex(pattern)  # Swift applyRegex: `.` stops at the end of a line unless the rule says `(?s)`
     except re.error:
         return []
-    results = []
-    for match in regex.finditer(content):
-        last_index = match.lastindex or 0
-        idx = group if group <= last_index else 0
-        try:
-            results.append(match.group(idx))
-        except Exception:
-            continue
+    note_regex_input(content, pattern, extracts=True)
+    wanted = group if group <= regex.groups else 0
+    if not prefiltered_regex(regex, content, False)[0]:
+        return []
+    results = [match.group(wanted) for match in regex_finditer(regex, content)]  # a group that took no part gives nothing
     return [x for x in results if x]
-
-
-def expand_regex_group_template(template: str, list_rule: str, item: str) -> str:
-    text = str(template or "")
-    if "$" not in text:
-        return text
-    patterns = _legado_all_in_one_patterns(str(list_rule or ""))
-    if not patterns:
-        return text
-    # The list item is the whole match of the last AllInOne pattern.
-    pattern = patterns[-1]
-    try:
-        match = re.search(pattern, item or "")
-    except re.error:
-        return text
-    if match is None:
-        return text
-
-    def repl(m: re.Match[str]) -> str:
-        index = int(m.group(1))
-        try:
-            return match.group(index) or ""
-        except Exception:
-            return ""
-
-    return re.sub(r"\$(\d+)", repl, text)
 
 
 def apply_replace_chain(value: str, chain: str) -> str:
@@ -14754,7 +15173,7 @@ def apply_replace_chain(value: str, chain: str) -> str:
 # --------------------------------------------------------------------------------------------------------------------------------------------------
 # R158c: user regexes over whole pages must neither be O(n^2) nor freeze every other worker.
 #
-# `re` holds the GIL for the whole call, so one catastrophic `re.sub` (m.hongxiu.com ruleContent.replaceRegex `##(\s|\S)*?阅读上一章|目录.*\s|-/-` on a
+# `re` holds the GIL for the whole call, so one catastrophic `re.sub` (sample-j ruleContent.replaceRegex `##(\s|\S)*?阅读上一章|目录.*\s|-/-` on a
 # 100K-char chapter whose literals are absent: ~150 s) freezes the batch's idle-timeout loop and every other worker. Two measures:
 #   1. an EXACT literal prefilter: a top-level alternation branch that provably needs a literal run absent from the text can never match, so it is
 #      dropped (all dropped = no match, instantly). Semantics stay those of `re`.
@@ -14916,6 +15335,8 @@ def prefiltered_regex(compiled: "re.Pattern[str]", text: str, replacement_uses_g
     """R158c exact prefilter. Returns (can_match, pattern_to_run): `can_match` False means NO match is possible in `text` (every top-level
     alternation branch needs a literal run that `text` lacks); otherwise the surviving branches (when some were dropped and renumbering is
     harmless) or the original pattern. Results are identical to running `compiled` on `text`."""
+    if not isinstance(compiled, re.Pattern):
+        return True, compiled  # one of the `regex` module, or one that steps like ICU (`icu_regex`)
     analysis = _analyze_regex_for_prefilter(compiled.pattern, compiled.flags)
     if analysis is None:
         return True, compiled
@@ -14946,13 +15367,36 @@ def _regex_large_timeout() -> float:
 
 @functools.lru_cache(maxsize=128)
 def _regex_module_pattern(pattern: str, flags: int) -> Any:
-    return _regex_module.compile(pattern, flags=flags | _regex_module.VERSION0)
+    return _regex_module.compile(icu_regex.for_regex_module(pattern), flags=flags | _regex_module.VERSION0)
+
+
+@functools.lru_cache(maxsize=512)
+def _risky_pattern(pattern: str) -> bool:
+    """The App's own list plus a repeated group that repeats something deeper inside (`((a+))+`), which hangs `re` just as well."""
+    if app_profiles.is_risky_regex(pattern):
+        return True
+    groups = [False]
+    closed = False  # the group that ended just now repeats something
+    for char in re.sub(r"\\.|\[\^?\]?[^\]]*\]", "x", pattern, flags=re.S):
+        repeats = char in "*+{"
+        if repeats and closed:
+            return True
+        closed = False
+        if char == "(":
+            groups.append(False)
+        elif char == ")" and len(groups) > 1:
+            closed = groups.pop()
+            groups[-1] = groups[-1] or closed
+        elif repeats:
+            groups[-1] = True
+    return False
 
 
 def large_input_pattern(compiled: "re.Pattern[str]", text: str) -> Any:
-    """The `regex`-module twin of `compiled` for a large `text` (GIL-free, timeout-capable); `compiled` itself for small inputs, when `regex` is
-    missing, or when `regex` cannot compile the pattern."""
-    if _regex_module is None or len(text) <= REGEX_LARGE_INPUT_CHARS:
+    """The `regex`-module twin of `compiled` (GIL-free, timeout-capable) for a large `text` and, R348, for a pattern that can backtrack
+    without end on a short one; `compiled` itself otherwise, when `regex` is missing, or when `regex` cannot compile the pattern."""
+    if _regex_module is None or not isinstance(compiled, re.Pattern) or (
+            len(text) <= REGEX_LARGE_INPUT_CHARS and not _risky_pattern(compiled.pattern)):
         return compiled
     try:
         return _regex_module_pattern(compiled.pattern, compiled.flags)
@@ -14962,8 +15406,10 @@ def large_input_pattern(compiled: "re.Pattern[str]", text: str) -> Any:
 
 def regex_search(compiled: "re.Pattern[str]", text: str) -> Any:
     """`compiled.search(text)`; over REGEX_LARGE_INPUT_CHARS with the `regex` module and the source's remaining budget as its timeout."""
+    if isinstance(compiled, icu_regex.Stepping):
+        compiled = compiled.inner  # the first match is the same
     runner = large_input_pattern(compiled, text)
-    if runner is compiled:
+    if isinstance(runner, re.Pattern):
         return compiled.search(text)
     timeout = _regex_large_timeout()
     try:
@@ -14974,14 +15420,43 @@ def regex_search(compiled: "re.Pattern[str]", text: str) -> Any:
 
 def regex_sub(compiled: "re.Pattern[str]", replacer: Any, text: str, count: int = 0) -> str:
     """`compiled.sub(replacer, text, count)` with the same large-input handling as `regex_search`."""
-    runner = large_input_pattern(compiled, text)
-    if runner is compiled:
+    stepping = isinstance(compiled, icu_regex.Stepping)
+    runner = large_input_pattern(compiled.inner if stepping else compiled, text)
+    if isinstance(runner, re.Pattern):
         return compiled.sub(replacer, text, count=count)
     timeout = _regex_large_timeout()
+    if stepping:
+        runner = icu_regex.Stepping(runner)
     try:
         return runner.sub(replacer, text, count=count, timeout=timeout, concurrent=True)
     except TimeoutError as error:
         raise SourceValidationDeadlineExceeded("regex substitution exceeded the source validation budget") from error
+
+
+def regex_finditer(compiled: "re.Pattern[str]", text: str) -> list[Any]:
+    """`list(compiled.finditer(text))` with the same handling as `regex_search`; the time counts for all matches together."""
+    stepping = isinstance(compiled, icu_regex.Stepping)
+    runner = large_input_pattern(compiled.inner if stepping else compiled, text)
+    if isinstance(runner, re.Pattern):
+        return list(compiled.finditer(text))
+    timeout = _regex_large_timeout()
+    if stepping:
+        runner = icu_regex.Stepping(runner)
+    try:
+        return list(runner.finditer(text, timeout=timeout, concurrent=True))
+    except TimeoutError as error:
+        raise SourceValidationDeadlineExceeded("regex search exceeded the source validation budget") from error
+
+
+def regex_fullmatch(compiled: "re.Pattern[str]", text: str) -> Any:
+    """`compiled.fullmatch(text)` with the same handling as `regex_search`."""
+    runner = large_input_pattern(compiled.inner if isinstance(compiled, icu_regex.Stepping) else compiled, text)
+    if isinstance(runner, re.Pattern):
+        return runner.fullmatch(text)
+    try:
+        return runner.fullmatch(text, timeout=_regex_large_timeout(), concurrent=True)
+    except TimeoutError as error:
+        raise SourceValidationDeadlineExceeded("regex match exceeded the source validation budget") from error
 
 
 def regex_find(compiled: "re.Pattern[str]", text: str) -> Any:
@@ -15094,6 +15569,7 @@ def legado_replace_regex(value: str, chain: str) -> str:
     pattern = parts[0]
     if not pattern:
         return value
+    note_regex_input(value, pattern)
     replacement = parts[1] if len(parts) > 1 else ""
     replace_first = len(parts) > 2
     # Readori compatibility: `^##https://…` must not prefix an absolute URL twice.
@@ -15103,10 +15579,7 @@ def legado_replace_regex(value: str, chain: str) -> str:
         if (repl.startswith(("http://", "https://")) or "{{" in replacement) and current.startswith(("http://", "https://")):
             return value
     try:
-        try:
-            regex = re.compile(java_regex_dot_to_python(pattern))
-        except re.error:
-            regex = re.compile(pattern)
+        regex = app_regex(pattern)
     except re.error:
         return replacement if replace_first else value.replace(pattern, replacement)
     # R158c: the exact literal prefilter (no match possible -> no scan at all) and the GIL-free large-input path; results equal plain `re`.
@@ -15235,6 +15708,25 @@ def _looks_mojibake(text: str) -> bool:
     return marker_count >= 8 and cjk_count < marker_count
 
 
+def _app_trusts_header_charset(encoding: str, data: bytes) -> bool:
+    """R334 (`content_type_charset_checked`), NetworkManager.trustsNonUTF8Header / the UTF-8 branch of decodeString: a Content-Type charset
+    the body contradicts is ignored and detection goes on."""
+    if not any(byte >= 0x80 for byte in data):
+        return True
+    decoded = data.decode("utf-8", errors="replace")
+    bad = decoded.count("\ufffd")
+    good = sum(1 for char in decoded if ord(char) >= 0x80) - bad
+    if encoding == "utf-8":
+        return bad <= 1 or good >= bad * 3  # isPlausiblyBrokenUTF8: a few bad bytes, or really GBK
+    if bad == 0 or good >= bad * 999 or (bad == 1 and good >= 16):
+        return False  # the body is UTF-8
+    if encoding not in ("iso-8859-1", "windows-1252"):
+        return True
+    high = [byte >= 0x80 for byte in data]
+    adjacent = sum(1 for previous, current in zip(high, high[1:]) if previous and current)
+    return adjacent * 5 < sum(high)
+
+
 def decode_response_text(resp: requests.Response, charset_override: str | None = None) -> str:
     data = resp.content or b""
     candidates: list[str] = []
@@ -15243,6 +15735,8 @@ def decode_response_text(resp: requests.Response, charset_override: str | None =
         _charset_from_content_type(resp.headers.get("Content-Type")),
     ]:
         enc = _encoding_from_charset(raw)
+        if enc and raw is not charset_override and not _app_trusts_header_charset(enc, data):
+            continue
         if enc and enc not in candidates:
             candidates.append(enc)
 
@@ -15332,16 +15826,45 @@ def classify_network_error(exc: BaseException | str) -> tuple[str, str]:
     return "other", message
 
 
+DROPPED = "dropped"
+
+
+@contextlib.contextmanager
+def watching_access():
+    """R340: yields the set of what the site did to the requests of this thread: `DROPPED` (the connection was cut, or the answer had not a
+    single byte) and the `page_signal`s of its pages. A repair looks at it before it tries the identity of a phone."""
+    before = getattr(_thread_local, "access_signals", None)
+    signals: set[str] = set()
+    _thread_local.access_signals = signals
+    try:
+        yield signals
+    finally:
+        _thread_local.access_signals = before
+
+
+def note_access(url: str, status: int, body: str, error: BaseException | None = None, landed: str = "", verification: bool = False) -> None:
+    if error is None and not body and 200 <= status < 300:
+        _thread_local.empty_answer = True
+    signals = getattr(_thread_local, "access_signals", None)
+    if signals is None:
+        return
+    if error is not None:
+        if classify_network_error(error)[0] == "connection reset":
+            signals.add(DROPPED)
+        return
+    if not body and 200 <= status < 300:
+        signals.add(DROPPED)
+    signal = "verification" if verification else app_profiles.page_signal(status, body, url, landed)
+    if signal:
+        signals.add(signal)
+    elif landed and is_same_site_url(url, url) and not is_same_site_url(url, landed):
+        signals.add("moved")  # taken to another site
+
+
 def begin_network_stage() -> None:
     """Forget the transport errors of the previous stage (per thread)."""
     _thread_local.network_events = []
-    _thread_local.explore_event_mark = 0
-
-
-def mark_explore_network_events() -> None:
-    """R159 (G5): the discovery pass starts here; `_mark_explore_failed` only reads the transport events recorded after this point (a timeout /
-    TLS error the SEARCH pass retried successfully must not be pinned on a later rule failure of the discovery)."""
-    _thread_local.explore_event_mark = len(getattr(_thread_local, "network_events", None) or [])
+    _thread_local.empty_answer = False
 
 
 # ---- R147 (L7): swallowed exceptions on the verdict path --------------------------------------------------------------
@@ -15410,7 +15933,7 @@ def first_network_event() -> dict[str, Any] | None:
     return dict(events[0]) if events else None
 
 
-# R159 (G6, biquge365 `搜索间隔15秒,请稍后重新搜索！`, freexiaoshuo): the App turns a zero-result HTML search page into `rateLimited` only when the
+# R159 (G6, sample-n `搜索间隔15秒,请稍后重新搜索！`, sample-p): the App turns a zero-result HTML search page into `rateLimited` only when the
 # page is a blocking / error page (`containsSearchBlockingPageSignals`) AND carries an anti-bot / rate-limit keyword
 # (`containsAntiBotOrRateLimitSignals`), BookSourceEngine.swift:867-876 (explore :1189-1191); the keyword lists are copied from :2225-2265
 # (the http-error part of the blocking test is the validator's `contains_http_error_page_signals`, already computed by the caller as `error_page`).
@@ -15474,6 +15997,16 @@ def _note_search_rate_limit(runtime: RuleRuntime, html: str, url: str, error_pag
     runtime.variables["__searchRateLimitedUrl"] = str(url or "")
 
 
+# What `_fetch_first_book_candidates` remembers about a failed search page.
+_SEARCH_FAILURE_FLAGS = ("__searchChallenge", "__searchRateLimited", "__searchRateLimitedUrl")
+
+
+def explore_was_refused() -> bool:
+    """The site answered the discovery request with 403 / 429: that says nothing about the phone (see `APP_ONLY_BLOCKED`)."""
+    events = getattr(_thread_local, "network_events", None) or []
+    return any(event.get("category") in ("http 403", "http 429") for event in events)
+
+
 def attach_rate_limited_error(detail: dict[str, Any], runtime: RuleRuntime, stage: str) -> bool:
     """Class the failure as `network error: rate limited` when the last empty search page was a throttle notice (no retry)."""
     variables = runtime.variables or {}
@@ -15493,14 +16026,14 @@ def attach_rate_limited_error(detail: dict[str, Any], runtime: RuleRuntime, stag
 
 
 # R159 (G5): transport-level categories of `classify_network_error` (the request never produced an HTTP response). An `http NNN` event is
-# often an expected probe (ndlib's explore GET answers 404 before the successful POST), so it must not relabel a later rule failure.
+# often an expected probe (sample-b's explore GET answers 404 before the successful POST), so it must not relabel a later rule failure.
 TRANSPORT_NETWORK_CATEGORIES = frozenset({
-    "tls", "timed out", "dns", "connection refused", "connection reset", "connection failed", "too many redirects",
+    APP_URL_FILTER_CATEGORY, "tls", "timed out", "dns", "connection refused", "connection reset", "connection failed", "too many redirects",
 })
 
 
-def first_transport_network_event(start: int = 0) -> dict[str, Any] | None:
-    for event in (getattr(_thread_local, "network_events", None) or [])[max(0, start):]:
+def first_transport_network_event() -> dict[str, Any] | None:
+    for event in getattr(_thread_local, "network_events", None) or []:
         if event.get("category") in TRANSPORT_NETWORK_CATEGORIES:
             return dict(event)
     return None
@@ -15510,10 +16043,10 @@ def attach_network_error(detail: dict[str, Any], stage: str, reason_is_generic: 
     """If the stage that just failed recorded a transport/HTTP error, put it into `detail` and make the
     failureReason `network error: <category>`. Returns whether an event was attached. `transport_only` considers only the events listed in
     TRANSPORT_NETWORK_CATEGORIES (no HTTP status events)."""
-    event = (
-        first_transport_network_event(int(getattr(_thread_local, "explore_event_mark", 0) or 0)) if transport_only else first_network_event()
-    )
+    event = first_transport_network_event() if transport_only else first_network_event()
     if not event:
+        if getattr(_thread_local, "empty_answer", False):
+            detail["emptyAnswer"] = True  # a success without a single byte: a repair asks again (`watching_access`)
         return False
     detail["networkError"] = dict(event, stage=stage)
     if reason_is_generic:
@@ -15529,10 +16062,10 @@ def app_http_error_blocks_rules(status: int, body: str, operation: str, has_logi
     loginCheckJs, or the status is a 4xx other than 401/403/407/408/429 whose body is non-empty without error-page
     signals and is JSON (HTML is accepted for search/explore only). status 0 = transport failure (handled apart).
 
-    This is the F3 rule that App 1.1.1 applies unchanged. App 1.1.2 (R156 G2) additionally hands the body to the rules for a
+    The App (R156 G2) additionally hands the body to the rules for a
     search / explore 404 or 410 (error pages included), and for any 4xx (except 401 / 403 / 407 / 408 / 429) when every rule of the
     operation is a pure-JS script; anti-bot pages and all 5xx still fail - that layer is `app_http_error_passes_to_rules_legado_parity`,
-    applied by `app_http_failure` under the 1.1.2 profile flag `http_error_body_to_rules`."""
+    applied by `app_http_failure`."""
     status = int(status or 0)
     # Only real HTTP status codes (100-599) are judged: 0 is a transport failure (recorded apart) and test stubs /
     # synthetic responses use small placeholder numbers.
@@ -15612,7 +16145,7 @@ def pure_javascript_rules_for_operation(src: dict[str, Any] | None, operation: s
 def app_http_error_passes_to_rules_legado_parity(
     status: int, body: str, operation: str, pure_javascript_rules: bool
 ) -> bool:
-    """R156 G2 (App profile 1.1.2), BookSourceEngine.passesLegadoParityHTTPErrorBody: Legado's AnalyzeUrl never looks at the
+    """R156 G2, BookSourceEngine.passesLegadoParityHTTPErrorBody: Legado's AnalyzeUrl never looks at the
     status, so rules always get the body. Beyond the F3 rule, the body also goes to the rules for a search / explore 404 or 410
     (a non-empty error page included) and, whatever the body, for rules that are pure JavaScript. 401 / 403 / 407 / 408 / 429,
     every 5xx and anti-bot / Cloudflare challenge pages stay errors."""
@@ -15631,7 +16164,7 @@ def app_http_failure(url: str, status: int, body: str, operation: str, src: dict
     """app_http_error_blocks_rules + record the HTTP status for the report. True = the stage's request failed."""
     has_login_check = bool(str((src or {}).get("loginCheckJs") or "").strip())
     if app_http_error_blocks_rules(status, body, operation, has_login_check):
-        if app_profiles.current_app_profile().http_error_body_to_rules and app_http_error_passes_to_rules_legado_parity(
+        if app_http_error_passes_to_rules_legado_parity(
             status, body, operation, pure_javascript_rules_for_operation(src, operation)
         ):
             if operation in ("search", "explore"):
@@ -15680,6 +16213,10 @@ def fetch_text(
     response_meta: dict[str, Any] | None = None,
     retry_with_default_headers: bool = True,
 ) -> tuple[str, str, int]:
+    connect_limit = REQUEST_CONNECT_TIMEOUT
+    # R334: the App gives every request 30 s (NetworkManager), connecting included.
+    timeout = max(timeout, APP_REQUEST_TIMEOUT)
+    connect_limit = APP_REQUEST_TIMEOUT
     timeout = remaining_source_validation_seconds(timeout)
     if _dbg.network_blocked():
         # R146: offline replay (rule tester) - answer like a transport failure, never touch the network.
@@ -15693,7 +16230,7 @@ def fetch_text(
 
     method = (method or "GET").upper()
     base_headers = dict(headers or {})
-    request_timeout = (min(REQUEST_CONNECT_TIMEOUT, max(1, timeout)), timeout)
+    request_timeout = (min(connect_limit, max(1, timeout)), timeout)
     structured_default_body = False
     if method == "POST" and body is not None and not any(k.lower() == "content-type" for k in base_headers):
         # R157 (searchExplore G4): without an explicit Content-Type a JSON / XML-looking body is sent as
@@ -15743,9 +16280,13 @@ def fetch_text(
                     allow_redirects=allow_redirects,
                 )
             text = decode_response_text(resp, charset_override=charset)
+            note_access(candidate_url, int(resp.status_code), text, landed=str(resp.url))
             if _dbg.active():
                 _dbg.emit_fetch(resp, url=candidate_url, method=method, attempt=_dbg_attempt, started=_dbg_started,
                                 request_headers=req_headers, request_body=body, charset=charset, text=text)
+            _thread_local.largest_response = max(
+                getattr(_thread_local, "largest_response", 0), len(getattr(resp, "content", b"") or b"")
+            )
             if response_meta is not None:
                 response_meta["headers"] = {
                     str(key): str(value)
@@ -15769,6 +16310,7 @@ def fetch_text(
                     _dbg_verify_started = time.perf_counter() if _dbg.active() else 0.0
                     verify_resp = session.get(verify_redirect_url, headers=req_headers, timeout=request_timeout, allow_redirects=True)
                     verify_text = decode_response_text(verify_resp, charset_override=charset)
+                    note_access(verify_redirect_url, int(verify_resp.status_code), verify_text, verification=True)
                     if _dbg.active():
                         _dbg.emit_fetch(verify_resp, url=verify_redirect_url, method="GET", attempt="verify",
                                         started=_dbg_verify_started, request_headers=req_headers, charset=charset,
@@ -15802,6 +16344,7 @@ def fetch_text(
             continue
 
     if last_error is not None:
+        note_access(url, 0, "", last_error)
         # R144a (F16): a transport failure is no longer swallowed silently; the cause is kept for the report.
         record_network_event(url, last_error)
     return "", (url or ""), 0
@@ -15825,6 +16368,7 @@ def fetch_bytes(session: requests.Session, url: str, headers: dict[str, str] | N
             if _dbg.active():
                 _dbg.emit_fetch(resp, url=candidate_url, method="GET", attempt=_dbg_attempt, started=_dbg_started,
                                 request_headers=req_headers, content=bytes(resp.content or b""))
+            note_access(candidate_url, int(resp.status_code), bytes(resp.content or b"")[:4_000].decode("utf-8", "replace"), landed=str(resp.url))
             return bytes(resp.content or b""), str(resp.url), int(resp.status_code)
         except SourceValidationDeadlineExceeded:
             raise
@@ -15839,6 +16383,7 @@ def fetch_bytes(session: requests.Session, url: str, headers: dict[str, str] | N
                 _dbg.emit_fetch_error(url=candidate_url, method="GET", attempt=_dbg_attempt, exc=exc)
             continue
     if last_error is not None:
+        note_access(url, 0, "", last_error)
         record_network_event(url, last_error)
     return b"", (url or ""), 0
 
@@ -15902,6 +16447,7 @@ def build_first_explore_url(
     (BookSourceEngine+Flagship.swift:149-150 buildUrlWithOptionsThrowing)."""
     previous_binding = getattr(runtime, "book_binding", "automatic")
     runtime.book_binding = "unbound"
+    _thread_local.explore_kinds_error = ""
     try:
         return _build_first_explore_url(explore_text, runtime, resolve_categories=resolve_categories, raw_template=raw_template)
     finally:
@@ -15926,8 +16472,11 @@ def _build_first_explore_url(
             generated_entries = parse_explore_kinds_app(generated or "", runtime.source_url)
             if generated_entries:
                 entries = generated_entries
+            if len(entries) == 1 and str(entries[0][0]).startswith("ERROR:"):
+                _thread_local.explore_kinds_error = str(entries[0][0])
+                return None
         else:
-            # R149 (B6): a title-only first line (潇湘书院 starts with `排行`, then `title::url` lines) is a header in the
+            # R149 (B6): a title-only first line (one source starts with `排行`, then `title::url` lines) is a header in the
             # App, not `GET /排行`.
             entries = parse_explore_kinds_app(explore_text, runtime.source_url)
     for _, url in entries:
@@ -15943,8 +16492,16 @@ def _build_first_explore_url(
         resolved = resolve_template(url, runtime, page=1)
         resolved = apply_page_expression_templates(resolved, 1)
         resolved = apply_legado_page_segments(resolved, 1)
-        return urljoin(runtime.base_url, resolved)
+        return app_profiles.join_url(runtime.base_url, resolved)
     return None
+
+
+def merge_header_defaults(headers: dict[str, str], defaults: dict[str, str]) -> dict[str, str]:
+    """`headers` plus every default the source did not set (header names compare case-insensitively, like URLRequest)."""
+    present = {str(name).lower() for name in headers}
+    merged = {name: value for name, value in defaults.items() if value and name.lower() not in present}
+    merged.update(headers)
+    return merged
 
 
 def make_runtime(src: dict[str, Any]) -> RuleRuntime:
@@ -15978,8 +16535,7 @@ def make_runtime(src: dict[str, Any]) -> RuleRuntime:
         source_search_url=str(src.get("searchUrl") or ""),
         source_concurrent_rate=str(src.get("concurrentRate") or ""),
     ))
-    merged_headers = dict(DEFAULT_BROWSER_HEADERS)
-    merged_headers.update(headers)
+    merged_headers = merge_header_defaults(headers, dict(APP_DEFAULT_REQUEST_HEADERS, Referer=base))
     return RuleRuntime(
         source_url=base,
         base_url=base,
@@ -16001,6 +16557,8 @@ def make_runtime(src: dict[str, Any]) -> RuleRuntime:
         source_concurrent_rate=str(src.get("concurrentRate") or ""),
         allows_user_interaction=False,
         interaction_state=new_interaction_state(),
+        source_default_referer=base if not has_request_header(headers, "Referer") else "",
+        source_rules=src,
     )
 
 
@@ -16019,7 +16577,7 @@ def request_search_or_explore(
     if template is not None:
         pass
     elif mode == "search":
-        template = app_profiles.app_search_url_template(src)
+        template = str(src.get("searchUrl") or "").strip()
     else:
         template = build_first_explore_url(
             str(src.get("exploreUrl") or ""), runtime, resolve_categories=True, raw_template=True
@@ -16030,9 +16588,10 @@ def request_search_or_explore(
     url = url.strip()
     if not url:
         return None
-    abs_url = urljoin(runtime.base_url, url) if not url.lower().startswith(("http://", "https://", "@js:", "<js>")) else url
+    abs_url = app_profiles.join_url(runtime.base_url, url) if not url.lower().startswith(("http://", "https://", "@js:", "<js>")) else url
     # R156 (network): a `data:` carrier keeps its typed options (`,{"type":"x"}`), which choose the synthetic response type.
     abs_url = request_url_preserving_typed_data_options(abs_url, opts)
+    abs_url = app_stage_request_url(abs_url, opts, runtime)
     charset = opts.get("charset") if isinstance(opts.get("charset"), str) else None
     method = opts.get("method", "GET")
     body = opts.get("body") if isinstance(opts.get("body"), str) else None
@@ -16094,12 +16653,13 @@ def _evaluate_book_list(rule: str, html: str, runtime: RuleRuntime) -> list[str]
     # `&&` chains patterns, so it must win over the generic sequence split.
     all_in_one = _legado_all_in_one_patterns(text)
     if all_in_one is not None:
-        return _legado_all_in_one_values(all_in_one, html)
+        runtime.all_in_one_groups = {}
+        return _legado_all_in_one_values(all_in_one, html, runtime.all_in_one_groups)
 
-    # R155 (C), App profile 1.1.2 only: `data.chapters@put:{total_page:data.total_page}` - Legado AnalyzeRule.getElements
+    # R155 (C): `data.chapters@put:{total_page:data.total_page}` - Legado AnalyzeRule.getElements
     # (:365-395) calls putRule(sourceRule.putMap) on the WHOLE content for each source rule and then evaluates the rule
-    # without its put as a list. 1.1.1 hands the whole text to the engines and ends up with a single bogus item.
-    if app_profiles.current_app_profile().list_put_on_whole_content and trailing_put_split(text) is not None:
+    # without its put as a list.
+    if trailing_put_split(text) is not None:
         put_base, put_bodies = trailing_put_split(text)  # type: ignore[misc]
         put_content_type = "json" if is_json_content(html) else "html"
         for put_body in put_bodies:
@@ -16145,7 +16705,7 @@ def _evaluate_book_list(rule: str, html: str, runtime: RuleRuntime) -> list[str]
         if js_match:
             js_code = _list_js_code(js_match.group(1).strip())
             tail = js_match.group(2).strip()
-            js_result = evaluate_js(js_code, html, runtime)
+            js_result = evaluate_js(js_code, html, runtime, final=not tail)
             out = js_result_to_list(js_result)
             if tail:
                 next_values: list[str] = []
@@ -16154,13 +16714,13 @@ def _evaluate_book_list(rule: str, html: str, runtime: RuleRuntime) -> list[str]
                 return next_values
             return out
     if low.startswith("<js>") and low.endswith("</js>"):
-        return js_result_to_list(evaluate_js(_list_js_code(text[4:-5]), html, runtime))
+        return js_result_to_list(evaluate_js(_list_js_code(text[4:-5]), html, runtime, final=True))
     if low.startswith("+<js>") and low.endswith("</js>"):
-        return js_result_to_list(evaluate_js(_list_js_code(text[5:-5]), html, runtime))
+        return js_result_to_list(evaluate_js(_list_js_code(text[5:-5]), html, runtime, final=True))
     if low.startswith("+@js:"):
-        return js_result_to_list(evaluate_js(_list_js_code(text[5:]), html, runtime))
+        return js_result_to_list(evaluate_js(_list_js_code(text[5:]), html, runtime, final=True))
     if low.startswith("@js:"):
-        return js_result_to_list(evaluate_js(_list_js_code(text[4:]), html, runtime))
+        return js_result_to_list(evaluate_js(_list_js_code(text[4:]), html, runtime, final=True))
 
     if "<js>" in text and "</js>" in text and not low.startswith(("<js>", "+<js>")):
         js_match = re.search(r"<js>([\s\S]*?)</js>", text, re.I)
@@ -16190,7 +16750,7 @@ def _evaluate_book_list(rule: str, html: str, runtime: RuleRuntime) -> list[str]
                         next_values.extend(evaluate_book_list(after_js, item, runtime))
                     return next_values
                 return out
-            return js_result_to_list(evaluate_js(js_code, html, runtime))
+            return js_result_to_list(evaluate_js(js_code, html, runtime, final=True))
 
     if low.startswith("@json:"):
         return evaluate_json_object_list(text[6:], html)
@@ -16266,31 +16826,13 @@ def _app_js_array(result: str) -> list[str]:
 def _evaluate_book_list_js_segments(segments: list[tuple[str, bool, bool]], html: str, runtime: RuleRuntime) -> list[str]:
     """Legado getElements over a rule with JS segments (R157 searchExplore G1).
 
-    The rule is cut at every `<js>` / `@js:` first on both profiles (App RuleType.parseUncached == Legado splitSourceRule); `&&` /
-    `||` / `%%` only apply inside a non-JS segment. What a JS segment receives differs:
-
-    * 1.1.2 (`list_rule_js_tail_whole_list`, Legado AnalyzeRule.getElements / E1): a JS segment after the first segment runs ONCE on
-      the whole current list (`result`), page text is `src`; its return is the new list. Every segment that FOLLOWS a JS segment runs on
-      the whole current list too (JSON mode: the list's JSON-array text; HTML mode: the items' outerHTML joined); selector ->
-      selector chains that never passed through JS stay per item.
-    * 1.1.1 (App RuleType `.combine`): every segment is evaluated PER ITEM of the previous segment's output; a JS segment sees the
-      item string as `result` / `src` and its result becomes an array (`evaluateToArray`: JSON array or one item)."""
-    if not app_profiles.current_app_profile().list_rule_js_tail_whole_list:
-        current = [html]
-        for segment_text, is_js, _at in segments:
-            produced: list[str] = []
-            for item in current:
-                if is_js:
-                    produced.extend(
-                        _app_js_array(evaluate_js(_list_js_code(segment_text.strip()), item, runtime, extra_vars={"src": item}))
-                    )
-                else:
-                    produced.extend(evaluate_book_list(segment_text, item, runtime))
-            current = produced
-            if not current:
-                break
-        return current
-    # 1.1.2 (E1 final): a JS segment AFTER the first segment runs once on the whole current list (`result` = the items: JSON objects
+    The rule is cut at every `<js>` / `@js:` first (App RuleType.parseUncached == Legado splitSourceRule); `&&` /
+    `||` / `%%` only apply inside a non-JS segment. As in Legado
+    AnalyzeRule.getElements, a JS segment after the first segment runs ONCE on
+    the whole current list (`result`), page text is `src`; its return is the new list. Every segment that FOLLOWS a JS segment runs on
+    the whole current list too (JSON mode: the list's JSON-array text; HTML mode: the items' outerHTML joined); selector ->
+    selector chains that never passed through JS stay per item."""
+    # E1 final: a JS segment AFTER the first segment runs once on the whole current list (`result` = the items: JSON objects
     # parsed back into objects in JSON mode, HTML items as outerHTML strings, with the Elements-like helpers) and what it returns
     # becomes the new list (JSON array -> items, any other non-empty result -> one item; an empty array or an exception -> empty);
     # selector segments still run per item; a leading JS segment sees the page.
@@ -16329,7 +16871,7 @@ def _evaluate_book_list_js_segments(segments: list[tuple[str, bool, bool]], html
                 # Only container items (`{...}` / `[...]`) are parsed back into objects; every other item stays a string.
                 result_items: list[Any] = []
                 result_raws: list[str] = []
-                json_mode = is_json_content(html)  # Swift `listResultIsJSON: isJSONContent(html)`: the PAGE decides, even for an empty list
+                json_mode = detect_content_is_json(html)  # Swift `listResultIsJSON: isJSONListSource(html)`: the PAGE decides, even for an empty list
                 for item in current:
                     result_raws.append(item)
                     stripped = item.strip()
@@ -16380,7 +16922,7 @@ def _evaluate_book_list_js_segments(segments: list[tuple[str, bool, bool]], html
                 content_string, pending_string = pending_string, None
                 current = evaluate_book_list(segment_text, content_string, runtime)
                 continue
-            if is_json_content(html):
+            if detect_content_is_json(html):
                 parts: list[str] = []
                 for item in current:
                     stripped = item.strip()
@@ -16459,8 +17001,8 @@ def evaluate_json_object_list(path: str, content: str) -> list[str]:
         if isinstance(obj, list):
             return [x for x in (json_container_to_string(item) for item in obj) if x]
     if path_text.startswith("."):
-        if app_profiles.current_app_profile().json_leading_dot_deep_scan and not path_text.startswith(("..", ".[")) and path_text not in {".", ".*"}:
-            # R155 (N), App profile 1.1.2: Jayway compiles a path that does not start with `$` / `@` as `"$." + path`, so
+        if not path_text.startswith(("..", ".[")) and path_text not in {".", ".*"}:
+            # R155 (N): Jayway compiles a path that does not start with `$` / `@` as `"$." + path`, so
             # `.bookList[*]` is `$..bookList[*]` (deep scan; AnalyzeByJSonPath hands the rule to JsonPath.read as is).
             path_text = "$." + path_text
         else:
@@ -16496,12 +17038,12 @@ def evaluate_json_object_list(path: str, content: str) -> list[str]:
 def first_result_to_book_url(
     source: dict[str, Any], item: str, rule_field: str, runtime: RuleRuntime, kind_rule: str = ""
 ) -> str:
-    url = evaluate_rule(rule_field, item, runtime, "json" if is_json_content(item) else "html")
+    url = address_rule_values(rule_field, item, runtime, "json" if is_json_content(item) else "html")
     raw_url = legado_get_string_unescape(url[0]) if url else ""
     if not raw_url and is_json_content(item) and contains_json_placeholder(rule_field):
         raw_url = substitute_json_placeholders(resolve_template(rule_field, runtime), item)
     if not raw_url:
-        return urljoin(runtime.base_url, "")
+        return app_profiles.join_url(runtime.base_url, "")
     resolved, opts = resolve_url_with_options(raw_url, runtime.base_url)
     out = compose_url_with_options(
         normalize_book_candidate_url_to_source_mirror(resolved.strip(), runtime.book_source_url),
@@ -16510,7 +17052,8 @@ def first_result_to_book_url(
 
     kind = ""
     if kind_rule.strip():
-        kind_values = evaluate_rule(kind_rule, item, runtime, "json" if is_json_content(item) else "html")
+        with _regex_does_not_count(kind_rule, runtime):
+            kind_values = evaluate_rule(kind_rule, item, runtime, "json" if is_json_content(item) else "html")
         kind = legado_joined_string_list(kind_values).strip()
 
     if not kind and is_json_content(item):
@@ -16534,7 +17077,9 @@ def first_result_to_book_url(
             .replace("{}", kind)
         )
 
-    if "{{" in out or "}}" in out or contains_json_placeholder(out):
+    # hasUnresolvedBookUrlTemplate: only the address; its options end in `}}` as soon as they carry headers
+    address = parse_url_options(out)[0] if not out.lstrip().startswith(("{", "[")) else ""
+    if "{{" in address or "}}" in address or contains_json_placeholder(address):
         return ""
     return out
 
@@ -16548,6 +17093,29 @@ def first_result_to_text(item: str, rule_field: str, runtime: RuleRuntime) -> st
     return evaluate_get_string(rule_field, item, runtime, "json" if is_json_content(item) else "html")
 
 
+def _drop_unkept_item_variables(runtime: RuleRuntime, before: dict[str, str]) -> None:
+    """RuleContext.serializedItemVariables: what a script of a found book put with `java.put` once the book had a name or an address
+    (`before`: the variables until then) goes on to the detail page only under the limits of `store_put_variable`; `@put` always does."""
+    variables = runtime.variables or {}
+    size = app_profiles.utf16_length
+    put = [name for name, value in sorted(variables.items())
+           if not name.startswith("__") and before.get(name) != value and name not in (runtime.rule_put_names or ())]
+    if not put:
+        return
+    kept = {name: value for name, value in variables.items() if name not in put or name in before}
+    kept.update({name: before[name] for name in put if name in before})
+    total = sum(size(name) + size(str(value)) for name, value in kept.items() if not name.startswith("__"))
+    for name in put:
+        value = str(variables[name])
+        updated = total + size(name) + size(value) - (size(name) + size(str(kept[name])) if name in kept else 0)
+        if size(value) < app_profiles.APP_PUT_VALUE_LIMIT and updated <= app_profiles.APP_PUT_TOTAL_LIMIT:
+            kept[name] = variables[name]
+            total = updated
+        else:
+            note_dropped_variable(runtime, value)
+    runtime.variables = kept
+
+
 def capture_search_item_rule_variables(rule: dict[str, Any], item: str, runtime: RuleRuntime) -> str:
     """Evaluate selected search-item side-effect fields before detail.
 
@@ -16556,23 +17124,21 @@ def capture_search_item_rule_variables(rule: dict[str, Any], item: str, runtime:
     """
     content_type = "json" if is_json_content(item) else "html"
     author = ""
-    bind_fields = app_profiles.current_app_profile().search_item_fields_visible_to_book_url
-    # R156 (J, 1.1.2): Legado BookList.kt:225-269 order (+ Readori's updateTime right after lastChapter, as the Swift engine does).
+    # R156 (J): Legado BookList.kt:225-269 order (+ Readori's updateTime right after lastChapter, as the Swift engine does).
     fields = (
         ("author", "kind", "wordCount", "lastChapter", "updateTime", "intro", "coverUrl")
-        if app_profiles.current_app_profile().list_item_legado_field_order
-        else ("author", "coverUrl", "intro", "kind", "lastChapter", "wordCount", "updateTime")
     )
     for field in fields:
         rule_text = str(rule.get(field) or "").strip()
         if not rule_text:
             continue
         try:
-            if field == "kind":  # getStringList
-                values = evaluate_rule(rule_text, item, runtime, content_type)
-            else:  # getString (non-isUrl): a Jsoup miss skips the following JS (R156 D)
-                with _evaluating_non_url_string_field():
+            with _regex_does_not_count(rule_text, runtime):
+                if field == "kind":  # getStringList
                     values = evaluate_rule(rule_text, item, runtime, content_type)
+                else:  # getString (non-isUrl): a Jsoup miss skips the following JS (R156 D)
+                    with _evaluating_non_url_string_field():
+                        values = evaluate_rule(rule_text, item, runtime, content_type)
         except Exception:
             continue
         if field == "author" and values:
@@ -16580,8 +17146,8 @@ def capture_search_item_rule_variables(rule: dict[str, Any], item: str, runtime:
                 author = legado_joined_string_list(values).strip()
             except Exception:
                 author = ""
-        if bind_fields and field in ("kind", "lastChapter", "intro", "coverUrl") and values:
-            # R157 (tocContent H qq, 1.1.2): BookList.kt:220-281 sets each evaluated field on the SearchBook before bookUrl is
+        if field in ("kind", "lastChapter", "intro", "coverUrl") and values:
+            # R157 (tocContent H): BookList.kt:220-281 sets each evaluated field on the SearchBook before bookUrl is
             # evaluated, so `book.kind` / `{{book.kind}}` (and the other fields) are visible to the bookUrl rule. wordCount has
             # no JS binding in the validator's `book` shim, so only its `@put` / `java.put` effect is kept.
             try:
@@ -17172,7 +17738,7 @@ def recover_deferred_chapter_api_content(
     page_id = extract_deferred_chapter_page_id(html)
     if not page_id:
         return ""
-    api_url = urljoin(final_url, "/api/chapter/detail")
+    api_url = app_profiles.join_url(final_url, "/api/chapter/detail")
     headers = dict(request_headers or {})
     headers["Referer"] = final_url
     headers.setdefault("X-Requested-With", "XMLHttpRequest")
@@ -17479,7 +18045,7 @@ def guess_all_chapters_url_from_html(html: str, page_base_url: str) -> str:
         soup = BeautifulSoup(html or "", "html.parser")
     except Exception:
         return ""
-    current = urljoin(page_base_url, page_base_url)
+    current = app_profiles.join_url(page_base_url, page_base_url)
     keywords = [
         "\u5168\u90e8\u7ae0\u8282",
         "\u67e5\u770b\u5168\u90e8\u7ae0\u8282",
@@ -17718,7 +18284,7 @@ def evaluate_init_rule_nonthrowing(rule: str, html: str, runtime: RuleRuntime, c
     mark = len(sink) if sink is not None else 0
     previous_error = getattr(runtime, "script_error", "")
     try:
-        # R158 (huarenv5): a lone `<js>..</js>` / `@js:` init answers its WHOLE string (App JSEngine.evaluateToArray returns `[s]` for a
+        # R158 (sample-r): a lone `<js>..</js>` / `@js:` init answers its WHOLE string (App JSEngine.evaluateToArray returns `[s]` for a
         # string result, and `evaluateString` takes that first value; Legado getElement(init) is the script value as it is). The generic
         # rule path splits a multi-line JS result into trimmed lines (`js_result_to_list`), which cut an init that returns the page
         # (`...;result`) down to its first line.
@@ -17795,6 +18361,14 @@ def detect_content_is_json(content: str) -> bool:
     return False
 
 
+def without_jsonp(content: str, rule: Any = "") -> str:
+    """R337: what one rule gets of a `callback({…})` response: a rule that starts with a script the whole text (Legado never unwraps it),
+    any other rule the JSON inside."""
+    if app_profiles.rule_starts_with_javascript(rule) or not detect_content_is_json(content):
+        return content
+    return extract_jsonp_body(content) or content
+
+
 def extract_jsonp_body(content: str) -> str | None:
     """BookSourceEngine.extractJSONPBody (BookSourceEngine.swift:2120): the text between the first `(` and the last `)`
     when it is a JSON object / array; None for a plain JSON body or anything else (R151)."""
@@ -17836,12 +18410,13 @@ def collect_app_book_candidates(
     name_rule_blank = not name_rule.strip()
     url_rule_blank = not url_rule.strip()
     book_urls: list[str] = []
+    skip_first = _SECOND_CANDIDATE.get()
+    first_key: str | None = None
     selected_variables: dict[str, str] | None = None
     selected_author = ""
     dbg_skipped = 0
-    legado_field_order = app_profiles.current_app_profile().list_item_legado_field_order
     for item in items:
-        item_runtime = RuleRuntime(**{**runtime2.__dict__, "variables": dict(runtime2.variables or {})})
+        item_runtime = RuleRuntime(**{**runtime2.__dict__, "variables": dict(runtime2.variables or {}), "rule_put_names": set()})
         name = "" if name_rule_blank else first_result_to_text(item, name_rule, item_runtime)
         name_recovered = False
         if not name.strip() and name_rule_blank:
@@ -17856,10 +18431,10 @@ def collect_app_book_candidates(
             dbg_skipped += 1
             continue
         item_author = ""
-        if legado_field_order:
-            # R156 (J, App profile 1.1.2): BookList.kt:220-281 evaluates name, author, kind, wordCount, lastChapter, intro,
-            # coverUrl and only then bookUrl, so an `@put` / `java.put` in any of them is visible to bookUrl.
-            item_author = capture_search_item_rule_variables(rule, item, item_runtime)
+        # R156 (J): BookList.kt:220-281 evaluates name, author, kind, wordCount, lastChapter, intro,
+        # coverUrl and only then bookUrl, so an `@put` / `java.put` in any of them is visible to bookUrl.
+        named_variables = dict(item_runtime.variables or {})
+        item_author = capture_search_item_rule_variables(rule, item, item_runtime)
         if url_rule_blank:
             book_url = fallback_url_from_item(item, runtime2.base_url, item_runtime)
         else:
@@ -17871,14 +18446,19 @@ def collect_app_book_candidates(
         if not str(book_url or "").strip() or not is_usable_rule_extracted_book_url(book_url, item, name, item_runtime):
             dbg_skipped += 1
             continue
-        if not legado_field_order:
-            item_author = capture_search_item_rule_variables(rule, item, item_runtime)
+        if skip_first:
+            if first_key is None:
+                first_key = candidate_url_key(book_url)
+                continue
+            if candidate_url_key(book_url) in ("", first_key):
+                break
         book_urls.append(book_url)
         if _dbg.active() and len(book_urls) <= 50:
             _dbg.emit("item", index=len(book_urls) - 1, name=name, value=book_url)
         if selected_variables is None:
+            _drop_unkept_item_variables(item_runtime, named_variables)
             selected_variables = dict(item_runtime.variables or {})
-            # R158 (H, qq `novel.html5.qq.com/`; both profiles): SearchBook.toBook() carries kind / lastChapter / intro / coverUrl into the Book that
+            # R158 (H, sample-qa): SearchBook.toBook() carries kind / lastChapter / intro / coverUrl into the Book that
             # the detail / toc stages see (`{{book.kind}}` in ruleBookInfo.tocUrl when the detail JSON has no kind of its own; App
             # SearchBook.kind -> Book.kind, BookSourceEngine.swift). Reserved `__book_*` keys carry them through `runtime.variables`.
             for _state_key in _SELECTED_BOOK_STATE_KEYS:
@@ -17909,17 +18489,30 @@ def has_effective_explore_book_list(src: dict[str, Any]) -> bool:
     return isinstance(search_rule, dict) and bool(str(search_rule.get("bookList") or "").strip())
 
 
-def _fetch_first_book_candidates(session: requests.Session, src: dict[str, Any], runtime: RuleRuntime) -> tuple[list[str], str]:
+# R337: the batch validation asks an entry for its second book when the first one is gone (`_second_sample`).
+_SECOND_CANDIDATE: "contextvars.ContextVar[bool]" = contextvars.ContextVar("readori_second_candidate", default=False)
+
+
+def _page_order_list_rule(rule: str) -> str:
+    """The App reverses a `-` list only after it stopped at the wanted number of books (`legadoSplitBookListReverse`), so its samples are the
+    first books of the page all the same."""
+    text = rule.strip()
+    return text[1:].strip() if _FIRST_CANDIDATE_ONLY.get() and len(text) > 1 and text.startswith("-") else rule
+
+
+def _fetch_first_book_candidates(
+    session: requests.Session, src: dict[str, Any], runtime: RuleRuntime, modes: tuple[str, ...] = ("search", "explore")
+) -> tuple[list[str], str]:
     """Batch validation search / discovery stage (R156 network T): `fetch_book_candidates` with the App's one-result window."""
     token = _FIRST_CANDIDATE_ONLY.set(True)
     try:
-        return fetch_book_candidates(session, src, runtime)
+        return fetch_book_candidates(session, src, runtime, modes=modes)
     finally:
         _FIRST_CANDIDATE_ONLY.reset(token)
 
 
 def search_book_from_detail_rules(src: dict[str, Any], runtime: RuleRuntime, body: str, final_url: str) -> tuple[str, str, dict[str, str]] | None:
-    """R158 (G8, both profiles; huarenv5): Legado BookList.analyzeBookList (:59-87) parses the response as a DETAIL page (`getInfoItem`,
+    """R158 (G8; sample-r): Legado BookList.analyzeBookList (:59-87) parses the response as a DETAIL page (`getInfoItem`,
     ruleBookInfo init / name / author) when the list is empty and `bookUrlPattern` is empty; a non-blank name makes a book whose url is the
     response url. App: `extractSearchBookFromDetailRules` (BookSourceEngine.swift ~1317; search at `bookItems.isEmpty`, explore in
     BookSourceEngine+Flagship.swift) - rule driven only, no heuristics. Returns (book url, author, variables) or None: `variables` are the
@@ -17933,7 +18526,7 @@ def search_book_from_detail_rules(src: dict[str, Any], runtime: RuleRuntime, bod
     if not name_rule or not final_url.strip():
         return None
     info_runtime = RuleRuntime(**{**runtime.__dict__, "source_url": final_url, "base_url": final_url, "book_url": final_url,
-                                  "book_toc_url": final_url, "variables": dict(runtime.variables or {})})
+                                  "book_toc_url": final_url, "variables": dict(runtime.variables or {}), "rule_put_names": set()})
     content = body
     try:
         init_rule = str(info_rule.get("init") or info_rule.get("initJs") or "").strip()
@@ -17941,11 +18534,15 @@ def search_book_from_detail_rules(src: dict[str, Any], runtime: RuleRuntime, bod
             transformed = evaluate_init_rule_nonthrowing(init_rule, content, info_runtime, "json" if is_json_content(content) else "html")
             if transformed:
                 content = transformed
-        content_type = "json" if is_json_content(content) else "html"
-        name = legado_get_string(name_rule, content, info_runtime, content_type).strip()
+        content_type = "json" if detect_content_is_json(content) else "html"
+        name = legado_get_string(name_rule, without_jsonp(content, name_rule), info_runtime, content_type).strip()
         if not name:
             return None
-        author = legado_get_string(str(info_rule.get("author") or ""), content, info_runtime, content_type).strip()
+        if _app_check_ends_after_detail(src) and not has_download_address(
+                info_rule.get("downloadUrls"), without_jsonp(content, info_rule.get("downloadUrls")), info_runtime):
+            return None
+        author_rule = str(info_rule.get("author") or "")
+        author = legado_get_string(author_rule, without_jsonp(content, author_rule), info_runtime, content_type).strip()
         # The App also evaluates intro / kind / lastChapter / updateTime / wordCount / coverUrl before capturing the variables, so an `@put`
         # inside any of them reaches the later stages.
         for field in ("intro", "kind", "lastChapter", "updateTime", "wordCount", "coverUrl"):
@@ -17953,7 +18550,7 @@ def search_book_from_detail_rules(src: dict[str, Any], runtime: RuleRuntime, bod
             if not field_rule:
                 continue
             try:
-                evaluate_rule(field_rule, content, info_runtime, content_type)
+                evaluate_rule(field_rule, without_jsonp(content, field_rule), info_runtime, content_type)
             except SourceValidationDeadlineExceeded:
                 raise
             except Exception:
@@ -17963,9 +18560,139 @@ def search_book_from_detail_rules(src: dict[str, Any], runtime: RuleRuntime, bod
     except Exception:
         return None
     before = dict(runtime.variables or {})
+    _drop_unkept_item_variables(info_runtime, before)
     captured = {key: value for key, value in (info_runtime.variables or {}).items()
                 if not str(key).startswith("__") and before.get(key) != value}
     return final_url, author, captured
+
+
+# R340: set while a repair checks a source (SourceRepairEnvironment.isRepairing): the search word that found the book before, "" for the source's
+# own. A repair waits and changes words by itself, so its checks search once.
+_CHECK_KEYWORD: "contextvars.ContextVar[str | None]" = contextvars.ContextVar("readori_check_keyword", default=None)
+
+# Address of a source -> when its site lets the next search through. The quick scan leaves it for the full check when it has no time to wait.
+_NEXT_SEARCH_AT: dict[str, float] = {}
+
+
+@contextlib.contextmanager
+def checking_a_repair(keyword: str = ""):
+    token = _CHECK_KEYWORD.set(keyword)
+    try:
+        yield
+    finally:
+        _CHECK_KEYWORD.reset(token)
+
+
+def _next_sample_seconds(more_to_check: bool) -> float | None:
+    """BookSourceValidator.nextSampleSeconds: what one more try may take. None when less than half of the time is left."""
+    deadline = getattr(_thread_local, "source_validation_deadline", None)
+    if deadline is None:
+        return float("inf")
+    left = deadline - time.monotonic()
+    if left <= 0 or left * 2 < getattr(_thread_local, "source_validation_limit", 0):
+        return None
+    return left * SECOND_SAMPLE_SHARE[more_to_check]
+
+
+def _wait_for_next_search(seconds: float) -> None:
+    ends = time.monotonic() + seconds
+    while (left := ends - time.monotonic()) > 0:
+        ensure_source_validation_time_remaining()
+        time.sleep(min(left, 0.5))
+
+
+def _search_sample(
+    runtime: RuleRuntime, keyword: str, source_key: str, search: Callable[[str], tuple[tuple[list[str], str], str]]
+) -> tuple[list[str], str]:
+    """R340, BookSourceValidator.searchSample. Legado's check searches once. Two more things are done here, neither of which passes a source
+    whose search finds no book: no book -> one more search for a well-known title (many sites do not take a short word such as 「我的」); the
+    site names a search interval of at most 30 seconds -> wait it out, once, and search again. Both only while half of the time is left."""
+    waited = False
+
+    def wait_out(seconds: int) -> bool:
+        nonlocal waited
+        if waited or runtime.search_needs_user or seconds > app_profiles.LONGEST_SEARCH_WAIT:
+            return False
+        available = _next_sample_seconds(True)
+        if available is None or seconds + 1 >= available:
+            runtime.search_unsettled = True
+            _NEXT_SEARCH_AT[source_key] = time.monotonic() + seconds + 1
+            return False
+        waited = True
+        if _dbg.active():
+            _dbg.emit("info", code="search_wait", value=f"网站限制搜索间隔，等 {seconds + 1} 秒再搜")
+        _wait_for_next_search(seconds + 1)
+        return True
+
+    def again(word: str, seconds: float) -> tuple[tuple[list[str], str], str]:
+        """One more search within `seconds`; what it runs into stays out of the result unless it finds a book."""
+        deadline = getattr(_thread_local, "source_validation_deadline", None)
+        variables, sink = runtime.variables, runtime.script_error_sink
+        errors, message = len(sink or []), runtime.script_error
+        events, reasons = list(getattr(_thread_local, "network_events", None) or []), stash_app_only(runtime)
+        runtime.variables = dict(start_variables)
+        found: tuple[tuple[list[str], str], str] = (([], ""), "timeout")
+        if deadline is not None:
+            _thread_local.source_validation_deadline = min(deadline, time.monotonic() + seconds)
+        try:
+            found = search(word)
+        except SourceValidationDeadlineExceeded:
+            pass
+        finally:
+            if not found[0][0] and _time_is_up():
+                runtime.search_unsettled = True  # the full check has more time than the quick scan
+            _thread_local.source_validation_deadline = deadline
+            if found[0][0]:
+                restore_app_only(runtime, reasons)
+            else:
+                runtime.variables, runtime.script_error = variables, message
+                if sink is not None:
+                    del sink[errors:]
+                _thread_local.network_events = events
+                if isinstance(runtime.interaction_state, dict):
+                    runtime.interaction_state["appOnly"] = reasons
+        ensure_source_validation_time_remaining()
+        return found
+
+    start_variables = dict(runtime.variables or {})
+    ready = _NEXT_SEARCH_AT.pop(source_key, 0.0) - time.monotonic()
+    if ready > 0 and ready < (_next_sample_seconds(True) or 0):
+        waited = True
+        _wait_for_next_search(ready)
+    found, end = search(keyword)
+    if end == "interval":
+        interval = runtime.search_interval_seconds
+        seconds = _next_sample_seconds(True) if wait_out(interval) else None
+        if seconds is None:
+            return found
+        # What this search finds is the result, whatever it is; only when it takes too long the interval stays the reason.
+        limit = getattr(_thread_local, "source_validation_deadline", None)
+        runtime.variables, runtime.search_interval_seconds = dict(start_variables), 0
+        if limit is not None:
+            _thread_local.source_validation_deadline = min(limit, time.monotonic() + seconds)
+        try:
+            found, end = search(keyword)
+        except SourceValidationDeadlineExceeded:
+            end, runtime.search_interval_seconds = "timeout", interval
+        finally:
+            _thread_local.source_validation_deadline = limit
+    if found[0] or end != "empty":
+        return found
+    other = app_profiles.other_search_word(keyword)
+    seconds = _next_sample_seconds(True)
+    if seconds is None:
+        runtime.search_unsettled = True
+        return found
+    second, end = again(other, seconds)
+    if end == "interval" and wait_out(runtime.search_interval_seconds):
+        seconds = _next_sample_seconds(True)
+        if seconds is not None:
+            second, end = again(other, seconds)
+    runtime.search_interval_seconds = 0
+    if not second[0]:
+        return found
+    runtime.search_keyword = other
+    return second
 
 
 def fetch_book_candidates(
@@ -17982,26 +18709,43 @@ def fetch_book_candidates(
     R156 (network T): inside `_fetch_first_book_candidates` (the batch validation) every entry stops at its first acceptable
     item like the App's `maximumResults: 1`; called directly it lists every candidate (workbench, tests)."""
     begin_network_stage()
+    if "search" in modes:
+        runtime.search_interval_seconds, runtime.search_keyword, runtime.search_unsettled = 0, "", False
+        runtime.search_needs_user = False
     runtime.explore_candidate = None
+    runtime.explore_link_empty = False
     search_rule = src.get("ruleSearch") or {}
     explore_rule = src.get("ruleExplore") or {}
     if isinstance(search_rule, dict) and isinstance(explore_rule, dict) and not str(explore_rule.get("bookList") or "").strip():
         explore_rule = search_rule
     has_search = bool(str(src.get("searchUrl") or "").strip()) and isinstance(search_rule, dict) and bool(str(search_rule.get("bookList") or "").strip())
     has_explore = bool(str(src.get("exploreUrl") or "").strip()) and isinstance(explore_rule, dict) and bool(str(explore_rule.get("bookList") or "").strip())
+    # R334: BookSourceValidator.doCheckSource looks at the entry URLs only; an entry without a list rule is still checked (and fails).
+    search_rule = search_rule if isinstance(search_rule, dict) else {}
+    explore_rule = explore_rule if isinstance(explore_rule, dict) else {}
+    has_search = bool(str(src.get("searchUrl") or "").strip())
+    has_explore = bool(str(src.get("exploreUrl") or "").strip())
     # R147 (task 1): exactly the App's single validation keyword (checkKeyWord verbatim, else "我的"), no rotation.
     custom_keywords = [str(item) for item in (keywords or []) if str(item) != ""]
     keywords = custom_keywords or app_validation_keywords(search_rule.get("checkKeyWord") if isinstance(search_rule, dict) else None)
+    keywords_of_source = list(keywords)
     if explore_url and isinstance(explore_rule, dict) and str(explore_rule.get("bookList") or "").strip():
         has_explore = True
 
-    # R147 (task 2): App doCheckSource records `发现规则为空` (an info label, NOT a failure) when the exploreUrl yields no
-    # category link; only a link that returns no book is `发现失效`.
+    # R147 (task 2): App doCheckSource records `发现规则为空` (an info label, NOT a failure) when the exploreUrl yields no category
+    # link; only a link that returns no book is `发现失效`. A category script that throws is `js失效` (doCheckSource :3001).
     explore_link_empty = [False]
-    # R151 (E1): the source-level variable state (before any search / discovery item bound its own `@put` values).
-    source_level_variables = dict(runtime.variables or {})
-    # R151 (E1): variables / author / base of the first discovery item, filled by try_mode("explore") (the explore pass
-    # that follows a passing search turns it into `runtime.explore_candidate`).
+
+    def note_blank_list_rule(rule: Any) -> None:
+        # R334: without a bookList rule the App guesses the list (JSON keys, common HTML containers); the validator does not.
+        if not str((rule or {}).get("bookList") or "").strip():
+            note_app_only(runtime, app_profiles.APP_ONLY_BLANK_RULE)
+
+    # R340: how the last search ended. "empty": it was carried out and found no book (App search returns []); "interval": the site asks to
+    # wait; "error": anything the App throws for.
+    search_end = {"kind": "error"}
+
+    # R151 (E1): variables / author / base of the first discovery item, filled by try_mode("explore").
     explore_capture: dict[str, Any] = {}
 
     def try_mode(mode: str) -> tuple[list[str], str]:
@@ -18018,7 +18762,16 @@ def fetch_book_candidates(
                 str(src.get("exploreUrl") or ""), runtime, resolve_categories=True, raw_template=True
             )
             if not template:
+                script_error = explore_kinds_error()
+                if script_error:
+                    # already known to be a genuine error (not a gap of the PC's JS layer), so not judged a second time
+                    if runtime.script_error_sink is not None:
+                        runtime.script_error_sink.append({"kind": "error", "message": script_error})
+                    runtime.script_error = runtime.script_error or script_error
+                    return [], ""
                 explore_link_empty[0] = True
+                if not has_search:
+                    note_app_only(runtime, app_profiles.APP_ONLY_NO_ENTRY)
                 return [], ""
             # R150: the category URL is a full AnalyzeUrl template (App explore(): buildUrlWithOptionsThrowing with keyword ""
             # and page 1), so `url,{method, body, headers, charset}` options and `{{js}}` / `{{page}}` apply to the discovery
@@ -18079,17 +18832,14 @@ def fetch_book_candidates(
             runtime2 = RuleRuntime(**{**runtime.__dict__, "source_url": final_url, "base_url": final_url})
             # R144a (F4): bookList has a rule here (has_explore), and the App's list heuristics (JSON wrapper
             # recovery, JSON key lists, HTML selector guesses) run only when the bookList rule is blank.
-            # R151 (E2): App explore() unwraps a JSONP body (`callback({...})`) before parseExploreResult, for both the
-            # request and the `@js:` branch (BookSourceEngine+Flagship.swift:224-227, BookSourceEngine.extractJSONPBody).
-            explore_body = html
-            if detect_content_is_json(html):
-                explore_body = extract_jsonp_body(html) or html
-            items = evaluate_book_list(str(explore_rule.get("bookList") or ""), explore_body, runtime2)
+            note_blank_list_rule(explore_rule)
+            list_rule = _page_order_list_rule(str(explore_rule.get("bookList") or ""))
+            items = evaluate_book_list(list_rule, without_jsonp(html, list_rule), runtime2)
             if _dbg.active():
                 _dbg.emit("list", field="bookList", rule=str(explore_rule.get("bookList") or ""), count=len(items),
                           value=items[0][:2000] if items else "")
             if not items:
-                detail_book = search_book_from_detail_rules(src, runtime2, explore_body, final_url)
+                detail_book = search_book_from_detail_rules(src, runtime2, html, final_url)
                 if detail_book is not None:
                     if _dbg.active():
                         _dbg.emit("info", code="detail_page", url=final_url, value="bookList 为空：按 ruleBookInfo 把响应当作详情页（Legado BookList getInfoItem）")
@@ -18128,6 +18878,7 @@ def fetch_book_candidates(
 
         # search
         for kw in keywords:
+            search_end["kind"] = "error"
             _reset_search_rate_limit(runtime)
             if _dbg.active():
                 _dbg.emit("keyword", value=kw)
@@ -18183,6 +18934,7 @@ def fetch_book_candidates(
             if response_url_differs_from_request(url, final_url) and is_likely_search_or_explore_landing_url(final_url, runtime):
                 if _dbg.active():
                     _dbg.emit("warn", code="landing", url=final_url)
+                search_end["kind"] = "empty"
                 continue
             # Rule-first parity with the iOS runtime and Legado. Only classify
             # the response as a challenge/error page if no usable rule result
@@ -18191,6 +18943,7 @@ def fetch_book_candidates(
             if is_likely_empty_search_json(html):
                 if _dbg.active():
                     _dbg.emit("warn", code="empty_json", url=final_url)
+                search_end["kind"] = "empty"
                 continue
             if matches_book_url_pattern(src, final_url):
                 if _dbg.active():
@@ -18198,7 +18951,9 @@ def fetch_book_candidates(
                 return [final_url], final_url
             runtime2 = RuleRuntime(**{**runtime.__dict__, "source_url": final_url, "base_url": final_url})
             # R144a (F4): no list heuristics after a rule-driven bookList (App: blank bookList only).
-            items = evaluate_book_list(str(search_rule.get("bookList") or ""), html, runtime2)
+            note_blank_list_rule(search_rule)
+            list_rule = _page_order_list_rule(str(search_rule.get("bookList") or ""))
+            items = evaluate_book_list(list_rule, without_jsonp(html, list_rule), runtime2)
             if _dbg.active():
                 _dbg.emit("list", field="bookList", rule=str(search_rule.get("bookList") or ""), count=len(items),
                           value=items[0][:2000] if items else "")
@@ -18212,7 +18967,17 @@ def fetch_book_candidates(
                         runtime.variables = dict(runtime.variables or {})
                         runtime.variables.update(_apply_selected_book_state(runtime, detail_book[2]))
                     return [detail_book[0]], final_url
+                runtime.search_interval_seconds = 0 if is_json_content(html) else app_profiles.search_interval_seconds(html)
+                if runtime.search_interval_seconds:
+                    search_end["kind"] = "interval"
+                    runtime.search_needs_user = app_profiles.asks_for_user(html)
+                    if _dbg.active():
+                        _dbg.emit("warn", code="search_interval", url=final_url,
+                                  value=app_profiles.search_interval_note(runtime.search_interval_seconds, runtime.search_needs_user))
+                    continue
                 _note_search_rate_limit(runtime, html, final_url, error_page)
+                if (runtime.variables or {}).get("__searchRateLimited") != "1":
+                    search_end["kind"] = "empty"
                 if error_page:
                     runtime.variables = dict(runtime.variables or {})
                     runtime.variables["__searchChallenge"] = "1"
@@ -18224,11 +18989,13 @@ def fetch_book_candidates(
                 if selected_variables:
                     runtime.variables = dict(runtime.variables or {})
                     runtime.variables.update(_apply_selected_book_state(runtime, selected_variables))
-                # R157 (tocContent E mowan): the author of the selected item is kept even when it has no variables (the
+                # R157 (tocContent E sample-x): the author of the selected item is kept even when it has no variables (the
                 # assignment used to sit inside the `if selected_variables` guard).
                 runtime.validation_book_author = selected_author
                 return book_urls, final_url
             _note_search_rate_limit(runtime, html, final_url, error_page)
+            if (runtime.variables or {}).get("__searchRateLimited") != "1":
+                search_end["kind"] = "empty"
             if error_page:
                 runtime.variables = dict(runtime.variables or {})
                 runtime.variables["__searchChallenge"] = "1"
@@ -18236,57 +19003,26 @@ def fetch_book_candidates(
                     _dbg.emit("warn", code="challenge", url=final_url)
         return [], ""
 
-    search_urls, search_base = try_mode("search")
+    def search_for(word: str) -> tuple[tuple[list[str], str], str]:
+        nonlocal keywords
+        keywords = [word]
+        errors_before = len(runtime.script_error_sink or [])
+        found = try_mode("search")
+        if any(entry.get("kind") == "error" for entry in (runtime.script_error_sink or [])[errors_before:]):
+            search_end["kind"] = "error"
+        return found, search_end["kind"]
+
+    if has_search and "search" in modes and _FIRST_CANDIDATE_ONLY.get() and not _SECOND_CANDIDATE.get() and not custom_keywords:
+        word = _CHECK_KEYWORD.get()
+        if word is None:
+            search_urls, search_base = _search_sample(runtime, keywords[0], str(src.get("bookSourceUrl") or ""), search_for)
+        else:  # a repair looks once, with the word that found the book before
+            (search_urls, search_base), _end = search_for(word or keywords[0])
+            runtime.search_keyword = word if search_urls and word != keywords_of_source[0] else ""
+    else:
+        search_urls, search_base = try_mode("search")
     if search_urls:
-        # R147 (task 2): the App also runs discovery after a passing search (BookSourceValidator.doCheckSource
-        # 2342-2392: "Discovery must still run after a successful search when the user selected both stages") and
-        # an exploreUrl whose first category returns no book is `发现失效` (2373), which fails the whole source; a
-        # category list without any link is only the info label `发现规则为空` (2391).
-        if has_explore and "search" in modes and "explore" in modes and explore_url is None:
-            # `has_explore` (exploreUrl set + a list rule; a section without its own bookList uses ruleSearch's, like the
-            # App's effectiveExploreRule()). The explore candidate must not replace the search candidate's variables.
-            saved_variables = dict(runtime.variables or {})
-            saved_author = runtime.validation_book_author
-            explore_sink = runtime.script_error_sink
-            explore_sink_mark = len(explore_sink) if explore_sink is not None else 0
-            # R151 (E1): the App's discovery candidate is an independent SearchBook (own request context), so the explore
-            # pass starts from the source-level variables, not from the search item's `@put` state.
-            runtime.variables = dict(source_level_variables)
-            explore_capture.clear()
-            mark_explore_network_events()
-            try:
-                explore_ok_urls, _explore_ok_base = try_mode("explore")
-            finally:
-                runtime.variables = saved_variables
-                runtime.validation_book_author = saved_author
-            if explore_ok_urls:
-                # BookSourceValidator.appendCandidate: candidates are keyed by the lower-cased trimmed URL part of
-                # `url,{options}`; a discovery book equal to the search book reuses its result (no second chain).
-                explore_book_url = str(explore_ok_urls[0])
-                runtime.explore_candidate = {
-                    "bookUrl": explore_book_url,
-                    "base": str(explore_capture.get("base") or _explore_ok_base or ""),
-                    "variables": dict(explore_capture.get("variables") or {}),
-                    "author": str(explore_capture.get("author") or ""),
-                    "reused": bool(candidate_url_key(explore_book_url))
-                    and candidate_url_key(explore_book_url) == candidate_url_key(str(search_urls[0])),
-                }
-            if not explore_ok_urls and not explore_link_empty[0]:
-                note_app_validation_failure(runtime)
-                runtime.variables = dict(runtime.variables or {})
-                runtime.variables["__exploreFailed"] = "1"
-                # R151 (E2): a script error thrown while building / evaluating the discovery request is the App's
-                # `js失效` (explore() rethrows RuleScriptError), not a silent empty list.
-                explore_script_errors = [
-                    str(entry.get("message") or "")
-                    for entry in (explore_sink[explore_sink_mark:] if explore_sink is not None else [])
-                    if entry.get("kind") == "error"
-                ]
-                if explore_script_errors:
-                    runtime.variables["__exploreScriptError"] = explore_script_errors[0]
-                if _dbg.active():
-                    _dbg.set_stage("explore")
-                    _dbg.emit("warn", code="explore_failed", value="发现失效：搜索通过，但发现页没有可用的书（App 判整个书源失效）")
+        # R339: the App checks this book down to its text before it opens the discovery (`_check_discovery`).
         return search_urls, search_base
     if has_search and "search" in modes:
         # R144a (F4): the App's batch validation runs search and discovery as independent checks
@@ -18297,12 +19033,31 @@ def fetch_book_candidates(
         note_app_validation_failure(runtime)
         # Discovery still runs like in the App (it can block an interaction, which BookSourceValidator records),
         # but its result never turns the failed search into a pass.
-        rescued_urls, _rescued_base = try_mode("explore") if has_explore else ([], "")
+        rescued_urls: list[str] = []
+        if has_explore:
+            search_reasons = app_only_reasons(runtime)
+            search_events = list(getattr(_thread_local, "network_events", None) or [])
+            search_flags = {key: (runtime.variables or {}).get(key) for key in _SEARCH_FAILURE_FLAGS}
+            rescued_urls, _rescued_base = try_mode("explore")
+            # R334: why the SEARCH failed is not changed by what the discovery ran into (a web view, a 403, a throttle notice).
+            if isinstance(runtime.interaction_state, dict) and not search_reasons:
+                runtime.interaction_state["appOnly"] = []
+            _thread_local.network_events = search_events
+            runtime.variables = {key: value for key, value in (runtime.variables or {}).items() if key not in _SEARCH_FAILURE_FLAGS}
+            runtime.variables.update({key: value for key, value in search_flags.items() if value is not None})
         if rescued_urls:
             runtime.variables = dict(runtime.variables or {})
             runtime.variables["__exploreOnlyRescue"] = "1"
         return [], ""
     explore_urls, explore_base = try_mode("explore")
+    runtime.explore_link_empty = explore_link_empty[0]
+    if explore_urls:
+        runtime.explore_candidate = {
+            "bookUrl": str(explore_urls[0]),
+            "base": str(explore_capture.get("base") or explore_base or ""),
+            "variables": dict(explore_capture.get("variables") or {}),
+            "author": str(explore_capture.get("author") or ""),
+        }
     return explore_urls, explore_base
 
 
@@ -18332,10 +19087,19 @@ def is_heuristic_http_error_page(html: str, status: int) -> bool:
     return bool(title) and contains_http_error_page_signals(f"<title>{title}</title>")
 
 
+_REMOVED_STATUSES = (404, 410)
+
+
 def fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: RuleRuntime, book_url: str) -> tuple[bool, str, str, str]:
     if _dbg.active():
         _dbg.set_stage("info")
-    result = _fetch_book_info(session, src, runtime, book_url)
+    runtime.put_not_kept = set()
+    try:
+        result = _fetch_book_info(session, src, runtime, book_url)
+        for name in runtime.put_not_kept:
+            note_dropped_variable(runtime, str((runtime.variables or {}).pop(name, "")))
+    finally:
+        runtime.put_not_kept = None
     if _dbg.active() and not result[0]:
         _dbg.emit("error", value=result[3] or "详情页没有解析出书名，也没有目录链接")
     return result
@@ -18357,7 +19121,7 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
     # a tocUrl rule nor a chapterList rule exists; otherwise tocUrl falls back to the book URL.
     toc_heuristics_allowed = toc_rule_blank and chapter_list_blank
     abs_url, request_options = resolve_url_with_options(book_url, runtime.base_url, runtime.headers or {})
-    request_url = request_url_preserving_typed_data_options(abs_url, request_options)
+    request_url = app_stage_request_url(request_url_preserving_typed_data_options(abs_url, request_options), request_options, runtime)
     request_method = str(request_options.get("method") or "GET")
     request_body = request_options.get("body") if isinstance(request_options.get("body"), str) else None
     request_charset = request_options.get("charset") if isinstance(request_options.get("charset"), str) else None
@@ -18391,7 +19155,9 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
             final_url = retry_final_url
             status = retry_status
             response_meta = retry_meta
+    runtime.detail_page_body = ""
     if app_http_failure(request_url, status, html, "book_info", src):
+        runtime.sample_removed = status in _REMOVED_STATUSES
         return False, "", "", f"HTTP {int(status)}"
     login_ok, html, final_url = apply_login_check_js(
         src, runtime, html, final_url, request_url, status,
@@ -18409,7 +19175,7 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
         probe_runtime = RuleRuntime(**{**runtime.__dict__, "source_url": request_url, "book_url": book_url})
         if is_likely_search_or_explore_landing_url(final_url, probe_runtime):
             return False, "", "", "detail redirected to source landing page"
-    original_html = html
+    original_html = runtime.detail_page_body = html
     next_data_json = extract_next_data_json(html) if not is_json_content(html) else ""
     if detail_blank and html.strip() and not is_json_content(html) and not next_data_json and is_heuristic_http_error_page(html, status):
         return False, "", "", "detail http error page"
@@ -18437,15 +19203,23 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
             html = transformed[0]
         if _dbg.active():
             _dbg.emit("field", field="init", rule=init_rule, value=transformed[0] if transformed else "")
+    # R337: a field rule that starts with a script gets a `callback({…})` response as it came, everything else the JSON inside.
+    response_text, html = html, without_jsonp(html)
+
+    def rule_input(rule: Any) -> str:
+        return response_text if app_profiles.rule_starts_with_javascript(rule) else html
+
     name = ""
     toc_url = ""
     if str(info_rule.get("name") or "").strip():
-        name_values = evaluate_rule(str(info_rule.get("name")), html, runtime2, "json" if is_json_content(html) else "html")
+        with _only_the_result_counts(info_rule.get("name")):  # a detail page without a name does not fail
+            name_values = evaluate_rule(str(info_rule.get("name")), rule_input(info_rule.get("name")), runtime2, "json" if is_json_content(html) else "html")
         if name_values:
             name = clean_recovered_book_name(legado_get_string_value(name_values))
             if name and not is_usable_search_book_title(name):
                 name = ""
-            runtime2.book_name = name
+            if name:  # the name of the search result stays when the detail page has none (R340: it gives way even when it is only punctuation)
+                runtime2.book_name = name
     if _dbg.active() and str(info_rule.get("name") or "").strip():
         _dbg.emit("field", field="name", rule=str(info_rule.get("name")), value=name)
     # R155 (Q) / R155b (P3-9): Legado BookInfo.kt:68-140 evaluates EVERY info field in order (name, author, kind, wordCount,
@@ -18456,22 +19230,22 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
     # below); their errors never fail the detail stage (Legado catches them).
     evaluated_info_side_effect_fields: set[str] = set()
 
-    bind_detail_fields = app_profiles.current_app_profile().search_item_fields_visible_to_book_url
 
     def run_info_side_effect_field(side_effect_field: str) -> None:
         if side_effect_field in evaluated_info_side_effect_fields:
             return
         side_effect_rule = str(info_rule.get(side_effect_field) or "").strip()
         side_effect_low = side_effect_rule.lower()
-        bind_field = bind_detail_fields and side_effect_field in ("lastChapter", "intro", "coverUrl") and bool(side_effect_rule)
+        bind_field = side_effect_field in ("lastChapter", "intro", "coverUrl") and bool(side_effect_rule)
         if not bind_field and "@put:" not in side_effect_low and "java.put(" not in side_effect_low:
             return
         evaluated_info_side_effect_fields.add(side_effect_field)
         saved_script_error = runtime2.script_error
         try:
-            field_text = evaluate_get_string(side_effect_rule, html, runtime2, "json" if is_json_content(html) else "html")
+            with _only_the_result_counts(side_effect_rule):
+                field_text = evaluate_get_string(side_effect_rule, rule_input(side_effect_rule), runtime2, "json" if is_json_content(html) else "html")
             if bind_field and (field_text or "").strip():
-                # R157 REV (1.1.2): BookInfo.kt:86-134 / Swift extractSearchBookFromDetailRules set each evaluated field on the Book
+                # R157 REV: BookInfo.kt:86-134 / Swift extractSearchBookFromDetailRules set each evaluated field on the Book
                 # before the tocUrl rule runs, so `book.intro` / `book.lastChapter` / `book.coverUrl` are visible to it.
                 field_text = field_text.strip()
                 if side_effect_field == "lastChapter":
@@ -18488,7 +19262,8 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
     run_info_side_effect_field("author")
     kind = ""
     if str(info_rule.get("kind") or "").strip():
-        kind_values = evaluate_rule(str(info_rule.get("kind")), html, runtime2, "json" if is_json_content(html) else "html")
+        with _only_the_result_counts(info_rule.get("kind")):
+            kind_values = evaluate_rule(str(info_rule.get("kind")), rule_input(info_rule.get("kind")), runtime2, "json" if is_json_content(html) else "html")
         if kind_values:
             kind = legado_joined_string_list(kind_values).strip()
     if not kind and kind_rule_blank and is_json_content(html):
@@ -18510,10 +19285,13 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
         runtime2.variables.update({"book.kind": kind, "bookKind": kind, "kind": kind})
     for side_effect_field in ("wordCount", "lastChapter", "intro", "coverUrl"):
         run_info_side_effect_field(side_effect_field)
+    if _app_check_ends_after_detail(src) and not has_download_address(
+            info_rule.get("downloadUrls"), rule_input(info_rule.get("downloadUrls")), runtime2):
+        return False, "", "", "download urls empty"
     if str(info_rule.get("tocUrl") or "").strip():
         toc_rule_text = str(info_rule.get("tocUrl"))
         content_type = "json" if is_json_content(html) else "html"
-        toc_values = evaluate_rule(toc_rule_text, html, runtime2, content_type)
+        toc_values = address_rule_values(toc_rule_text, rule_input(toc_rule_text), runtime2, content_type)
         if not any(str(value).strip() for value in toc_values):
             literal_toc = substitute_makeup_rule_templates(toc_rule_text, html, runtime2, content_type)
             literal_toc = substitute_json_placeholders(literal_toc, html)
@@ -18593,9 +19371,7 @@ def _fetch_book_info(session: requests.Session, src: dict[str, Any], runtime: Ru
     # responses, so the check is limited to a body that is JSON itself.
     if isinstance(json_obj, dict) and not html.lstrip().startswith("<") and is_likely_detail_error_json(json_obj):
         detail_error_text = _app_json_fallback_string(json_obj, ["msg", "message", "error", "errorMsg", "reason"]) or "detail api error"
-        if not app_profiles.current_app_profile().detail_error_json_requires_empty_info:
-            return False, "", "", detail_error_text
-        # R155b J (1.1.2): Legado BookInfo never rejects a body; the App only throws when nothing usable was extracted
+        # R155b J: Legado BookInfo never rejects a body; the App only throws when nothing usable was extracted
         # (no book name and no tocUrl distinct from the book URL; BookSourceEngine.swift getBookInfo).
         stripped_toc_url = toc_url.strip()
         if not name.strip() and (not stripped_toc_url or stripped_toc_url in {book_url, abs_url}):
@@ -18819,7 +19595,7 @@ def legado_resolve_embedded_image_url(raw: str, base_url: str) -> str:
     elif url_part.startswith("//"):
         resolved = f"{urlparse(base_url or '').scheme or 'https'}:{url_part}"
     else:
-        resolved = urljoin(base_url, url_part) if base_url else url_part
+        resolved = app_profiles.join_url(base_url, url_part) if base_url else url_part
     if len(text) > len(url_part):
         return resolved + text[len(url_part):]
     return resolved
@@ -19199,7 +19975,7 @@ def fetch_dynamic_catalog_items_from_html(session: requests.Session, html: str, 
             break
     if not book_id:
         return []
-    api_url = urljoin(final_url, f"/json/bookcatalog_json.aspx?bookid={book_id}")
+    api_url = app_profiles.join_url(final_url, f"/json/bookcatalog_json.aspx?bookid={book_id}")
     json_text, _, status = fetch_text(session, api_url, headers=runtime.headers)
     if status == 0 or not json_text.strip():
         return []
@@ -19353,7 +20129,7 @@ def fallback_search_items_from_content(html: str) -> list[str]:
 # R156 (network T): BookSourceValidator.validateCandidate asks for `engine.fetchFirstTocPage(book:, chapterLimit: 16)`
 # (`BookSourceValidator` TOC stage, `fetchFirstTocPage(chapterLimit: 16)`) = getChapterList(firstPageOnly: true, firstPageChapterLimit: 16).
 APP_VALIDATION_TOC_CHAPTER_LIMIT = 16
-# R158 (1.1.2 `content_sample_dedups_whole_toc_page`): the rows past the 16-chapter window are scanned for repeated chapter urls only when
+# R158: the rows past the 16-chapter window are scanned for repeated chapter urls only when
 # there are at most this many and the scan takes at most TOC_TAIL_SECONDS (the App's first-page tail urls use the same limits); beyond
 # either limit the window-only approximation stays.
 TOC_TAIL_URL_ROW_CAP = 5000
@@ -19370,7 +20146,7 @@ def _is_usable_content_page_url(url: str) -> bool:
         return False
     if text.lower().startswith("data:"):
         return True
-    if not (is_plausible_source_url(text) or is_plausible_request_url(text)):
+    if not is_plausible_rule_authored_url(text):
         return False
     url_part = parse_url_options(text)[0].strip()
     low = url_part.lower()
@@ -19378,6 +20154,40 @@ def _is_usable_content_page_url(url: str) -> bool:
         return False
     scheme = urlparse(url_part).scheme.lower()
     return scheme in {"http", "https"}
+
+
+_CHAPTER_NUMBER = re.compile(r"第\s*([0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*[章节篇回集话]")
+_STATED_TOC_PAGES = re.compile(r">\s*(?:第\s*)?1\s*/\s*([0-9]{1,4})\s*[页頁]?\s*<")
+
+
+def _item_text(item: str) -> str:
+    return BeautifulSoup(item, "html.parser").get_text(" ", strip=True)
+
+
+def is_numbered_chapter_title(text: str) -> bool:
+    """App ChapterReadingOrder.sequenceNumber(fromTitle:) != nil: 「第 12 章」, 「第十二回」, …"""
+    match = _CHAPTER_NUMBER.search(text)
+    if match is None:
+        return False
+    number = match.group(1)
+    if number.isdecimal():
+        return True
+    return not any(char.isdecimal() for char in number) and bool(number.strip("零〇"))
+
+
+def _paged_toc_looks_short(next_rule: str, html: str, content_type: str, runtime: RuleRuntime, current: set[str]) -> bool:
+    """R340 (App pagedTocLooksShort): the next-page rule gives several pages at once (nothing is turned after that), fewer than the page says
+    there are. No request; a rule with a script or a template is not judged."""
+    low = next_rule.lower()
+    if content_type != "html" or not next_rule.strip() or any(mark in low for mark in ("@js:", "<js>", "{{", "@put")):
+        return False
+    stated = _STATED_TOC_PAGES.search(html)
+    if stated is None or int(stated.group(1)) <= 1:
+        return False
+    found = {resolve_url_with_options(value, runtime.source_url)[0] for value in
+             legado_string_list_values(evaluate_rule(next_rule, html, runtime, content_type))}
+    pages = found - current - {""}
+    return len(pages) > 1 and len(pages) + 1 < int(stated.group(1))
 
 
 _TOC_TAIL_INLINE_TEMPLATE_RE = re.compile(r"\{\{([\s\S]*?)\}\}")
@@ -19393,6 +20203,67 @@ def _toc_tail_url_rule_has_inline_script(rule: str) -> bool:
         if re.search(r"[A-Za-z_$][A-Za-z0-9_$]*\s*\(", body):
             return True
     return False
+
+
+def _has_js_segment(rule: str) -> bool:
+    low = rule.lower()
+    return "@js:" in low or ("<js>" in low and "</js>" in low)
+
+
+def _toc_tail_is_scanned(toc_rule: dict[str, Any], *, reversed_list: bool, heuristic_toc: bool) -> bool:
+    """A blank chapterUrl rule is still scanned (Swift: evaluateString("") is "", every row's url becomes the page url)."""
+    rule = str(toc_rule.get("chapterUrl") or "").strip()
+    return not (heuristic_toc or reversed_list or _has_js_segment(rule) or _toc_tail_url_rule_has_inline_script(rule))
+
+
+class _TocRow(NamedTuple):
+    url: str
+    title: str
+    runtime: "RuleRuntime"
+    index: int
+    count: int
+    variables: dict[str, str]  # of the toc page, before the row was evaluated
+    page: str
+
+
+def _comparable_page(address: str) -> str:
+    """ChapterVolumePolicy.comparablePage: without the anchor of a place in the page (`#/chapter/1` and `#cid=1` turn the page: kept), the
+    difference of protocols and one slash at the end."""
+    page, mark, anchor = address.partition("#")
+    if not all(char.isalpha() or char.isnumeric() or char in "-_" for char in anchor):
+        page += mark + anchor
+    if page[:7].lower() == "http://":
+        page = "https://" + page[7:]
+    return page[:-1] if page.endswith("/") else page
+
+
+def _has_no_body_page(row: _TocRow, toc_address: str) -> bool:
+    """R347, ChapterVolumePolicy.hasNoBodyPage: a volume row that is only a headline. Legado knows the address that starts with the title; the
+    App also counts an empty one, one that is no address, and the toc page itself."""
+    if not row.runtime.chapter_is_volume:
+        return False
+    address, toc = row.url.strip(), toc_address.strip()
+    low = address.lower()
+    if not address or (row.title and address.startswith(row.title)) or not ("://" in low or low.startswith(("data:", "/"))):
+        return True
+    if not toc or address == toc:
+        return bool(toc)
+    return parse_url_options(address)[0] == address and _comparable_page(address) == _comparable_page(parse_url_options(toc)[0])
+
+
+def _toc_sample(rows: list[_TocRow], later_urls: set[str], toc_address: str) -> list[_TocRow]:
+    """BookSourceValidator.validationChapterSample: of the rows with one address the last stays (Legado BookChapterList.kt:114-125, over the
+    whole page: `later_urls` are the rows after the window), volume rows without a page of their own go, the first two are the sample.
+    R158c: a toc page that lists its chapters more than once has every row of the window in `later_urls`; the window alone counts then."""
+    def sample(seen: set[str]) -> list[_TocRow]:
+        kept = []
+        for row in reversed(rows):
+            if not row.url or row.url not in seen:
+                seen.add(row.url)
+                kept.append(row)
+        return [row for row in reversed(kept) if not _has_no_body_page(row, toc_address)][:2]
+
+    return sample(set(later_urls)) or (sample(set()) if later_urls else [])
 
 
 def _toc_tail_chapter_urls(
@@ -19413,10 +20284,9 @@ def _toc_tail_chapter_urls(
     `BookSourceEngine.collectWindowOverflowChapterURLs` (BookSourceEngine.swift ~3797; called from `getChapterList` when the 16-row window is full).
 
     Only a chapterUrl rule without a JS segment or an inline script `{{java..}}` is evaluated (otherwise the window-only approximation stays, an
-    empty set); no request is made; a list-less toc (`heuristic_toc`) and a reversed list (it keeps the FIRST occurrence, BookChapterList.kt:119-128)
-    skip the scan. Row filters as in Swift: a redundant JSON digest row is skipped; a name rule without JS must evaluate to a non-empty title; a
+    empty set); no request is made; a list-less toc (`heuristic_toc`) and a reversed list skip the scan. Row filters as in Swift: a redundant JSON digest row is skipped; a name rule without JS must evaluate to a non-empty title; a
     url holding `option@` / `@put` / `@get` is skipped; an empty url is the page url (BookChapterList.kt:230-241) but a volume / audio row with an
-    empty url (or a volume rule holding JS) is skipped; `#` / `javascript:` / `mailto:` links are the page url; a non-volume url must be
+    empty url (or a volume rule holding JS) is skipped; `#` / `javascript:` / `mailto:` links are the page url (a volume row with one is skipped, R341); a non-volume url must be
     `_is_usable_content_page_url`. Limits: at most TOC_TAIL_URL_ROW_CAP rows (the FIRST rows are scanned) and TOC_TAIL_SECONDS (checked every
     64 rows); on either limit the urls collected so far are KEPT (Swift `break`), not dropped. A validation deadline is re-raised.
     """
@@ -19425,17 +20295,11 @@ def _toc_tail_chapter_urls(
     chapter_list_rule = str(toc_rule.get("chapterList") or "").strip()
     is_volume_rule = str(toc_rule.get("isVolume") or "").strip()
 
-    def has_js_segment(rule: str) -> bool:
-        low_rule = rule.lower()
-        return "@js:" in low_rule or ("<js>" in low_rule and "</js>" in low_rule)
-
-    # A blank chapterUrl rule is still scanned (Swift: evaluateString("") is "", every row's url becomes the page url).
-    if (heuristic_toc or reversed_list or has_js_segment(chapter_url_rule)
-            or _toc_tail_url_rule_has_inline_script(chapter_url_rule)):
+    if not _toc_tail_is_scanned(toc_rule, reversed_list=reversed_list, heuristic_toc=heuristic_toc):
         return set()
-    name_rule_is_checkable = bool(chapter_name_rule) and not has_js_segment(chapter_name_rule)
+    name_rule_is_checkable = bool(chapter_name_rule) and not _has_js_segment(chapter_name_rule)
     volume_rule_blank = not is_volume_rule
-    volume_rule_has_js = has_js_segment(is_volume_rule)
+    volume_rule_has_js = _has_js_segment(is_volume_rule)
     non_digest_ids: set[str] | None = None
     deadline = time.monotonic() + TOC_TAIL_SECONDS
     urls: set[str] = set()
@@ -19475,12 +20339,8 @@ def _toc_tail_chapter_urls(
                 if not (legado_get_string_value(title_values).strip() if title_values else ""):
                     continue
             if chapter_url_rule:
-                expanded = expand_regex_group_template(chapter_url_rule, chapter_list_rule, tail_item)
-                if expanded != chapter_url_rule and "$" not in expanded:
-                    raw_values = [expanded]
-                else:
-                    with _evaluating_non_url_string_field():
-                        raw_values = evaluate_rule(chapter_url_rule, tail_item, tail_runtime, tail_type)
+                with _evaluating_non_url_string_field():
+                    raw_values = address_rule_values(chapter_url_rule, tail_item, tail_runtime, tail_type)
             else:
                 raw_values = []
             raw = raw_values[0] if raw_values and raw_values[0].strip() else ""
@@ -19501,13 +20361,16 @@ def _toc_tail_chapter_urls(
             if "option@" in raw or "@put" in raw or "@get" in raw:
                 continue
             url = resolve_url_preserving_options(raw, final_url) if raw.strip() else ""
-            if raw.strip().lower().startswith(("#", "javascript:", "mailto:")):
+            link_has_no_page = raw.strip().lower().startswith(("#", "javascript:", "mailto:"))
+            if link_has_no_page:
                 url = final_url
             is_volume = False
             if not volume_rule_blank and not volume_rule_has_js:
                 with _evaluating_non_url_string_field():
                     volume_values = evaluate_rule(is_volume_rule, tail_item, tail_runtime, tail_type)
                 is_volume = legado_is_true(legado_get_string_value(volume_values))
+            if is_volume and link_has_no_page:  # R341: `title + index` in the main loop, never the url of another row
+                continue
             if not url:
                 if audio_source or is_volume or (not volume_rule_blank and volume_rule_has_js):
                     continue
@@ -19536,7 +20399,7 @@ def resolve_toc_source(
     `first_page_only` (R156 network T; the batch validation stage `_run_toc_stage` passes True) mirrors the App's validation window: chapter items are evaluated only until
     APP_VALIDATION_TOC_CHAPTER_LIMIT (16) chapters were collected (`getChapterList` `firstPageChapterLimit`) and the walk stops
     after the first page that produced a chapter (:3568); it is off for a reversed list with a nextTocUrl rule (:2684).
-    The default (workbench / debug engine, unit tests) walks the whole table of contents.
+    The default (workbench / debug engine, unit tests) walks the whole table of contents; the sample is chosen by the same rule.
     """
     begin_network_stage()
     if _dbg.active():
@@ -19554,22 +20417,19 @@ def resolve_toc_source(
     # own rule is blank. A non-blank rule result is never replaced.
     heuristic_toc = not chapter_list_rule
     name_rule_blank = heuristic_toc or not chapter_name_rule
-    # R156 (E, App profile 1.1.2): Legado BookChapterList.kt:230-241 - an empty chapterUrl result is the page URL (baseUrl),
+    # R156 (E): Legado BookChapterList.kt:230-241 - an empty chapterUrl result is the page URL (baseUrl),
     # never the item's first link; that recovery stays only for sources without a chapterList rule.
-    url_rule_blank = heuristic_toc or (
-        not chapter_url_rule and not app_profiles.current_app_profile().empty_chapter_url_rule_uses_base_url
-    )
+    url_rule_blank = heuristic_toc
     has_next_toc_rule = bool(str(toc_rule.get("nextTocUrl") or "").strip())
     toc_list_reversed = len(chapter_list_rule) > 1 and chapter_list_rule.startswith("-")
     window_only = bool(first_page_only) and not (toc_list_reversed and has_next_toc_rule)
     window_chapter_count = 0
-    current_profile = app_profiles.current_app_profile()
 
     normalized_toc_url = (toc_url or "").strip()
     effective_toc_url = normalized_toc_url or book_url
-    # R156 (A, App profile 1.1.2): Legado BookChapterList has no `.txt` shortcut - a source with a chapterList rule is read
+    # R156 (A): Legado BookChapterList has no `.txt` shortcut - a source with a chapterList rule is read
     # through its rule (the App's `.txt` shortcut in `getChapterList` applies only without a chapterList rule).
-    txt_shortcut_allowed = heuristic_toc or not current_profile.txt_shortcut_only_without_toc_rule
+    txt_shortcut_allowed = heuristic_toc
     if txt_shortcut_allowed and is_direct_text_document_url(effective_toc_url):
         return True, effective_toc_url, effective_toc_url, "正文", 1, 1, 1
 
@@ -19593,16 +20453,19 @@ def resolve_toc_source(
     first_chapter_final_url = ""
     first_chapter_url = ""
     first_chapter_title = ""
-    # R157 REV (1.1.2 `content_sample_dedups_by_url`): the rows of the first 16-chapter window, duplicates included; the sample is
+    # R157 REV: the rows of the first 16-chapter window, duplicates included; the sample is
     # chosen after the page loop (keepLastChapterPerURL, then the first remaining chapter).
-    window_rows: list[tuple[str, str, RuleRuntime, int, int, dict[str, str]]] = []
-    dedup_window = window_only and app_profiles.current_app_profile().content_sample_dedups_by_url
+    window_rows: list[_TocRow] = []
+    toc_address = toc_url.strip() or book_url  # App `Book.tocAddress`
+    # A reversed list with further pages: the App joins all pages, then turns the whole list around.
+    pages_reversed = toc_list_reversed and has_next_toc_rule
+    page_rows: list[list[_TocRow]] = []
     seen_chapter_urls: set[str] = set()
     # R156 (network G1 / H): the "all chapters" link and the pagination guesses mirror the App's getChapterList: with no nextTocUrl rule
     # (a chapterList rule does not disable them) the first page gets `discoverTocRangeOptionCandidates`, then (>= 15 items)
     # `discoverTocPaginationCandidates`, and only when both found nothing `guessAllChaptersUrlFromHTML`. The App backs the first page's
     # chapters up before the jump (`chaptersBeforeAllChaptersJump`) and restores them when the jump page yields no new chapter (the
-    # `newChaptersThisPage == 0` branch) or, App 1.1.2 only, when its request fails; a jump page with fewer but > 0 new chapters keeps its
+    # `newChaptersThisPage == 0` branch) or when its request fails; a jump page with fewer but > 0 new chapters keeps its
     # result (the backup is dropped). `guess_origin` remembers, for a guessed page that REPLACES the unprocessed first page, how to
     # re-queue it; `all_chapters_jump_urls` marks the "all chapters" pages.
     guessed_toc_urls: set[str] = set()
@@ -19617,7 +20480,9 @@ def resolve_toc_source(
         abs_url, request_options = resolve_url_with_options(current_url, runtime_seed.base_url, runtime_seed.headers or {})
         if not abs_url:
             continue
-        request_url = request_url_preserving_typed_data_options(abs_url, request_options)
+        request_url = app_stage_request_url(
+            request_url_preserving_typed_data_options(abs_url, request_options), request_options, runtime_seed
+        )
         request_method = str(request_options.get("method") or "GET")
         request_body = request_options.get("body") if isinstance(request_options.get("body"), str) else None
         request_charset = request_options.get("charset") if isinstance(request_options.get("charset"), str) else None
@@ -19661,9 +20526,6 @@ def resolve_toc_source(
             # empty page; any other request error fails the whole table of contents.
             if _dbg.active():
                 _dbg.emit("warn", code="http_error", url=request_url, status=status)
-            if current_url in all_chapters_jump_urls and not app_profiles.current_app_profile().all_chapters_jump_failure_restores:
-                # App 1.1.1: the first page's chapters were cleared for the jump and a failed jump page does not restore them.
-                return False, "", "", "", pages + 1, first_page_item_count, len(seen_chapter_urls)
             if current_url in guessed_toc_urls:
                 pages += 1
                 origin = guess_origin.pop(current_url, None)
@@ -19672,6 +20534,8 @@ def resolve_toc_source(
                     queue.insert(0, origin[0])
                 continue
             if pages == 0 or not has_next_toc_rule:
+                runtime.toc_request_failed = True
+                runtime.sample_removed = status in _REMOVED_STATUSES
                 return False, "", "", "", pages, first_page_item_count, len(seen_chapter_urls)
             pages += 1
             continue
@@ -19689,7 +20553,7 @@ def resolve_toc_source(
             pages += 1
             continue
         if heuristic_toc and not is_json_content(html) and is_heuristic_http_error_page(html, status):
-            book_abs = urljoin(runtime_seed.base_url, book_url)
+            book_abs = app_profiles.join_url(runtime_seed.base_url, book_url)
             book_key = f"GET {book_abs} "
             if book_abs and book_key not in visited and book_abs not in queue and book_abs != abs_url:
                 queue.insert(0, book_abs)
@@ -19788,14 +20652,17 @@ def resolve_toc_source(
                     continue
 
         tail_urls: set[str] = set()
+        # The whole walk reads the rows after the window anyway; they count where the App's scan of them does.
+        tail_urls_count = not window_only and _toc_tail_is_scanned(toc_rule, reversed_list=toc_list_reversed, heuristic_toc=heuristic_toc)
+        untitled_chapter_rows = 0
         for item_index, item in enumerate(items):
             # R156 (network T): firstPageChapterLimit - stop evaluating items once the App's 16-chapter window is full
             # (`getChapterList` firstPageChapterLimit); every item costs several rule / JS evaluations.
             if window_only and window_chapter_count >= APP_VALIDATION_TOC_CHAPTER_LIMIT:
-                # R158 (1.1.2 `content_sample_dedups_whole_toc_page`; ciyuanji / xxsy): BookChapterList.kt:114-125 dedups the WHOLE list
+                # R158 (sample-g / sample-f): BookChapterList.kt:114-125 dedups the WHOLE list
                 # (the last duplicate wins), so a pinned "latest chapter" row that repeats after the window is never the first chapter.
                 # Evaluate only the chapterUrl rule for the rest of the page (no JS rule, no network, at most TOC_TAIL_URL_ROW_CAP rows / TOC_TAIL_SECONDS).
-                if dedup_window and current_profile.content_sample_dedups_whole_toc_page:
+                if not tail_urls:
                     tail_urls = _toc_tail_chapter_urls(
                         items[item_index:], item_index, toc_rule, runtime2, content_type, final_url,
                         reversed_list=toc_list_reversed, heuristic_toc=heuristic_toc, name_rule_blank=name_rule_blank,
@@ -19828,13 +20695,9 @@ def resolve_toc_source(
                 "variables": dict(runtime2.variables or {}),
             })
             # Extract title - use rule or fallback
-            expanded_chapter_name_rule = expand_regex_group_template(chapter_name_rule, chapter_list_rule, item)
             if chapter_name_rule:
-                if expanded_chapter_name_rule != chapter_name_rule and "$" not in expanded_chapter_name_rule:
-                    title_values = [expanded_chapter_name_rule]
-                else:
-                    with _evaluating_non_url_string_field():  # App evaluateGetString (listMode false)
-                        title_values = evaluate_rule(chapter_name_rule, item, item_runtime, item_type)
+                with _evaluating_non_url_string_field():  # App evaluateGetString (listMode false)
+                    title_values = evaluate_rule(chapter_name_rule, item, item_runtime, item_type)
                 title = legado_get_string_value(title_values).strip() if title_values else ""
             else:
                 title = ""
@@ -19853,16 +20716,9 @@ def resolve_toc_source(
             # Extract chapter URL - use rule or fallback
             current_element_url_rule = _is_current_element_url_rule(chapter_url_rule)
             if chapter_url_rule:
-                expanded_chapter_url_rule = expand_regex_group_template(chapter_url_rule, chapter_list_rule, item)
-                if expanded_chapter_url_rule != chapter_url_rule and "$" not in expanded_chapter_url_rule:
-                    raw_urls = [expanded_chapter_url_rule]
-                else:
-                    with _evaluating_non_url_string_field():  # Legado: getString(urlRule), not isUrl
-                        raw_urls = evaluate_rule(chapter_url_rule, item, item_runtime, item_type)
-                if len(raw_urls) > 1 and raw_urls[0].strip().lower().startswith(("http://", "https://")) and ",{" in "\n".join(raw_urls):
-                    raw_chapter_url = "\n".join(raw_urls)
-                else:
-                    raw_chapter_url = raw_urls[0] if raw_urls and raw_urls[0].strip() else ""
+                with _evaluating_non_url_string_field():  # Legado: getString(urlRule), not isUrl
+                    raw_urls = address_rule_values(chapter_url_rule, item, item_runtime, item_type)
+                raw_chapter_url = raw_urls[0] if raw_urls and raw_urls[0].strip() else ""
                 # R155 (B): a JS-produced chapter URL may still carry `@get:{key}` (BookSourceEngine.swift:3102 expands it).
                 raw_chapter_url = substitute_variable_references(raw_chapter_url, item_runtime)
                 if contains_json_placeholder(raw_chapter_url):
@@ -19871,13 +20727,13 @@ def resolve_toc_source(
                     raw_chapter_url = substitute_css_placeholders(raw_chapter_url, item, item_runtime, item_type)
                 if "{{" in raw_chapter_url and "}}" in raw_chapter_url:
                     raw_chapter_url = _resolve_js_template_expressions(raw_chapter_url, item_runtime, input_text=item)
-                # R157 (tocContent J, 1.1.2): a JS rule that returned "" is an empty URL (Legado -> title + index for a volume, baseUrl
+                # R157 (tocContent J): a JS rule that returned "" is an empty URL (Legado -> title + index for a volume, baseUrl
                 # otherwise, BookChapterList.kt:230-241), never its own source text (the template fallback injected the script).
                 # Swift `ruleContainsJavaScriptSegment`: `@js:` or `<js>` + `</js>`; with a JS segment the whole literal-template branch is skipped.
                 chapter_url_rule_low = chapter_url_rule.lower()
                 js_chapter_url_rule = "@js:" in chapter_url_rule_low or ("<js>" in chapter_url_rule_low and "</js>" in chapter_url_rule_low)
                 if contains_json_placeholder(chapter_url_rule) and not (
-                    js_chapter_url_rule and app_profiles.current_app_profile().js_chapter_url_empty_no_literal_fallback
+                    js_chapter_url_rule
                 ) and (
                     not raw_chapter_url.strip() or contains_json_placeholder(raw_chapter_url)
                 ):
@@ -19890,6 +20746,14 @@ def resolve_toc_source(
                 chapter_url = resolve_url_preserving_options(raw_chapter_url, final_url) if raw_chapter_url.strip() else ""
             else:
                 chapter_url = ""
+            # A link that is only `#`, `javascript:` or `mailto:` stands for the toc page (BookSourceEngine.swift `linkHasNoPage`), set before a
+            # guessed toc looks for the real link in the same row.
+            low_raw_chapter_url = raw_chapter_url.strip().lower() if chapter_url_rule else ""
+            if any(mark in low_raw_chapter_url for mark in ("option@", "@put", "@get")):
+                continue
+            link_has_no_page = low_raw_chapter_url.startswith(("#", "javascript:", "mailto:"))
+            if link_has_no_page:
+                chapter_url = final_url
             # A bare HTML attribute rule (href/src) cannot address a JSON item
             # (e.g. validator-synthesised app-cover-data chapters); the rule
             # engine no longer guesses JSON aliases, so recover the URL here.
@@ -19909,7 +20773,7 @@ def resolve_toc_source(
             update_time_rule = str(toc_rule.get("updateTime") or "").strip()
             chapter_tag = ""
             if update_time_rule:
-                with _evaluating_non_url_string_field():
+                with _evaluating_non_url_string_field(), _regex_does_not_count(update_time_rule, item_runtime):
                     tag_values = evaluate_rule(update_time_rule, item, item_runtime, item_type)
                 chapter_tag = legado_get_string_value(tag_values).strip() if tag_values else ""
             if not chapter_tag and toc_item_object and (heuristic_toc or not update_time_rule):
@@ -19928,23 +20792,33 @@ def resolve_toc_source(
                 volume_values = evaluate_rule(is_volume_rule, item, item_runtime, item_type) if is_volume_rule else []
             is_volume_text = legado_get_string_value(volume_values)
             if not is_volume_text and toc_item_object and (heuristic_toc or not is_volume_rule):
-                # R155b (1.1.2): "volume" is a volume number in many APIs, not a boolean (BookSourceEngine.swift isVolume fallback).
-                is_volume_keys = ["isVolume", "is_volume", "isPart"] if app_profiles.current_app_profile().toc_volume_key_excluded else ["isVolume", "is_volume", "volume", "isPart"]
+                # R155b: "volume" is a volume number in many APIs, not a boolean (BookSourceEngine.swift isVolume fallback).
+                is_volume_keys = ["isVolume", "is_volume", "isPart"]
                 is_volume_text = json_first_text(toc_item_object, is_volume_keys)
             is_volume = legado_is_true(is_volume_text) or (heuristic_toc and is_likely_volume_title(title))
             item_runtime.chapter_is_volume = is_volume
             item_runtime.variables["__chapter.isVolume"] = is_volume
 
+            # R159 (sample-c) / BookSourceEngine: the raw address of a volume row that starts with its title is kept as it is
+            # (`https://host/序章` would no longer start with it).
+            if is_volume and title and chapter_url_rule and raw_chapter_url.strip().startswith(title):
+                chapter_url = raw_chapter_url.strip()
+            # R341: a volume row whose link is only `#`, `javascript:` or `mailto:` has no page of its own: it gets the `title + index`
+            # placeholder. A real link found in the same row is kept (`chapterUrl == finalUrl`).
+            if is_volume and link_has_no_page and chapter_url == final_url:
+                chapter_url = ""
+            item_runtime.chapter_url = item_runtime.variables["__chapter.url"] = chapter_url
             if not chapter_url:
                 chapter_url = f"{title}{item_index}" if is_volume else final_url
                 item_runtime.chapter_url = chapter_url
                 item_runtime.variables["__chapter.url"] = chapter_url
             if not title:
+                if window_only and item_type == "html" and is_numbered_chapter_title(_item_text(item)):
+                    untitled_chapter_rows += 1
                 continue
-            window_chapter_count += 1
 
             is_vip_rule = str(toc_rule.get("isVip") or "").strip()
-            with _evaluating_non_url_string_field():
+            with _evaluating_non_url_string_field(), _regex_does_not_count(is_vip_rule, item_runtime):
                 vip_values = evaluate_rule(is_vip_rule, item, item_runtime, item_type) if is_vip_rule else []
             is_vip_text = legado_get_string_value(vip_values)
             if not is_vip_text and toc_item_object and (heuristic_toc or not is_vip_rule):
@@ -19954,7 +20828,7 @@ def resolve_toc_source(
             item_runtime.variables["__chapter.isVip"] = is_vip
 
             is_pay_rule = str(toc_rule.get("isPay") or "").strip()
-            with _evaluating_non_url_string_field():
+            with _evaluating_non_url_string_field(), _regex_does_not_count(is_pay_rule, item_runtime):
                 pay_values = evaluate_rule(is_pay_rule, item, item_runtime, item_type) if is_pay_rule else []
             is_pay_text = legado_get_string_value(pay_values)
             if not is_pay_text and toc_item_object and (heuristic_toc or not is_pay_rule):
@@ -19963,76 +20837,36 @@ def resolve_toc_source(
             item_runtime.chapter_is_pay = is_pay
             item_runtime.variables["__chapter.isPay"] = is_pay
 
-            # Volume rows are valid Legado chapters, but the validator selects
-            # the first fetchable text chapter for its content-stage probe.
-            # App batch validation (BookSourceValidator `fetchFirstTocPage`): only volume rows whose URL is the synthetic `title + index`
-            # are dropped from the sample; a volume with a real URL stays a chapter. The full walk keeps skipping every volume row.
-            # R159 (wenxue88, 1.1.2 `toc_volume_raw_url_title_prefix_filter`): Legado checks `isVolume && url.startsWith(title)` on the RAW chapter url
-            # (BookChapterList / LiveSourceCheckTest), the App keeps the raw url of such a volume row so the same filters drop it; the absolutized
-            # url (`https://host/序章`) no longer starts with the title.
-            volume_raw_url_is_title = bool(
-                is_volume and chapter_url_rule and title
-                and app_profiles.current_app_profile().toc_volume_raw_url_title_prefix_filter
-                and raw_chapter_url.strip().startswith(title)
-            )
-            if is_volume and (not window_only or chapter_url.startswith(title) or volume_raw_url_is_title):
+            if not is_volume and not _is_usable_content_page_url(chapter_url):
                 continue
-            if heuristic_toc and is_likely_toc_noise_title(title, chapter_url, final_url):
+            if heuristic_toc and not is_volume and is_likely_toc_noise_title(title, chapter_url, final_url):
                 continue
-            low_raw_chapter_url = raw_chapter_url.strip().lower() if chapter_url_rule else ""
-            if chapter_url and low_raw_chapter_url.startswith(("#", "javascript:", "mailto:")):
-                chapter_url = final_url
-            if chapter_url:
-                if dedup_window:
-                    window_rows.append((chapter_url, title, item_runtime, item_index, len(items), dict(runtime2.variables or {})))
-                if chapter_url not in seen_chapter_urls:
-                    seen_chapter_urls.add(chapter_url)
-                    if _dbg.active() and len(seen_chapter_urls) <= 200:
-                        _dbg.emit("item", index=len(seen_chapter_urls) - 1, name=title, value=chapter_url, volume=False)
-                    if not first_chapter_url and not dedup_window:
-                        first_chapter_final_url = final_url
-                        first_chapter_url = chapter_url
-                        first_chapter_title = title
-                        _adopt_first_chapter_runtime(runtime, runtime2.variables or {}, item_runtime, chapter_url, title, item_index, len(items))
-                    elif first_chapter_url and not dedup_window and len(seen_chapter_urls) == 2:
-                        runtime.next_chapter_url = chapter_url
+            window_chapter_count += 1
+            row = _TocRow(chapter_url, title, item_runtime, item_index, len(items), dict(runtime2.variables or {}), final_url)
+            if not first_chapter_url and (pages_reversed or window_chapter_count <= APP_VALIDATION_TOC_CHAPTER_LIMIT):
+                window_rows.append(row)
+            elif tail_urls_count:
+                tail_urls.add(chapter_url)
+            if chapter_url not in seen_chapter_urls and not _has_no_body_page(row, toc_address):
+                seen_chapter_urls.add(chapter_url)
+                if _dbg.active() and len(seen_chapter_urls) <= 200:
+                    _dbg.emit("item", index=len(seen_chapter_urls) - 1, name=title, value=chapter_url, volume=is_volume)
 
-        if dedup_window and window_rows and not first_chapter_url:
-            # R157 REV / tocContent C xxsy: Legado BookChapterList.kt:119-128 (App keepLastChapterPerURL): of the window's chapters only the
-            # LAST one per url stays (a reversed toc keeps the first), then the first remaining chapter is the content sample. A
-            # baseUrl placeholder row (empty link rule) that repeats later in the window therefore never is the sample.
-            kept_rows = window_rows
-            if toc_list_reversed:
-                seen_urls: set[str] = set()
-                kept_rows = [row for row in window_rows if not (row[0] in seen_urls or seen_urls.add(row[0]))]
-            else:
-                def _keep_last_per_url(later_urls: set[str]) -> list[tuple[str, str, RuleRuntime, int, int, dict[str, str]]]:
-                    survivors: list[tuple[str, str, RuleRuntime, int, int, dict[str, str]]] = []
-                    for row in reversed(window_rows):
-                        if row[0] not in later_urls:
-                            later_urls.add(row[0])
-                            survivors.append(row)
-                    return list(reversed(survivors))
+        if window_only and pages == 1 and window_chapter_count and (
+            (untitled_chapter_rows >= 3 and untitled_chapter_rows * 4 >= untitled_chapter_rows + window_chapter_count)
+            or _paged_toc_looks_short(str(toc_rule.get("nextTocUrl") or ""), html, content_type, runtime2, {abs_url, final_url})
+        ):
+            runtime.toc_may_be_incomplete = True
 
-                kept_rows = _keep_last_per_url(set(tail_urls))
-                # R158c (dbxsd / dbxsn, App `validationChapterSample`): a toc page that lists its chapters more than once puts every window
-                # row into `tail_urls`, which would empty the sample ("no usable chapter"). Legado keeps the last occurrence of a url (the
-                # repeated list), whose page is the very one the window row points at, so an EMPTY sample falls back to the window-only
-                # dedup (the pre-R158 behaviour). `tail_urls` is empty unless 1.1.2 `content_sample_dedups_whole_toc_page` collected it.
-                if not kept_rows and tail_urls:
-                    kept_rows = _keep_last_per_url(set())
-            # Nothing left to sample (App `guard let firstChapter = chapters.first else` fails the stage) is the ordinary "no usable
-            # chapter" outcome below.
-            if kept_rows:
-                pick_url, pick_title, pick_runtime, pick_index, pick_count, pick_base = kept_rows[0]
-                first_chapter_final_url = final_url
-                first_chapter_url = pick_url
-                first_chapter_title = pick_title
-                _adopt_first_chapter_runtime(
-                    runtime, pick_base, pick_runtime, pick_url, pick_title, pick_index, pick_count,
-                    kept_rows[1][0] if len(kept_rows) > 1 else "",
-                )
-        window_rows.clear()
+        if pages_reversed:
+            page_rows.append(window_rows)
+            window_rows = []
+        elif window_rows:
+            sample = _toc_sample(window_rows, tail_urls, toc_address)
+            window_rows = []
+            if sample:
+                first_chapter_final_url, first_chapter_url, first_chapter_title = sample[0].page, sample[0].url, sample[0].title
+                _adopt_sample(runtime, sample)
 
         # App `newChaptersThisPage == 0` branch on a jump page: the guessed page produced no chapter at all (items without a usable
         # chapter, all duplicates) -> restore the first page like a failed / empty jump page.
@@ -20047,7 +20881,8 @@ def resolve_toc_source(
             break
         next_rule = str(toc_rule.get("nextTocUrl") or "").strip()
         if next_rule and current_url not in next_toc_batch_urls:
-            next_values = legado_string_list_values(evaluate_rule(next_rule, html, runtime2, content_type))
+            with _only_the_result_counts(next_rule):
+                next_values = legado_string_list_values(evaluate_rule(next_rule, html, runtime2, content_type, scripts_receive_list=True))
             if _dbg.active():
                 _dbg.emit("field", field="nextTocUrl", rule=next_rule, value="\n".join(next_values))
             resolved_next_urls: list[str] = []
@@ -20081,17 +20916,28 @@ def resolve_toc_source(
                     queue.append(range_url)
                     guessed_toc_urls.add(range_url)
         if (
-            not first_chapter_url
+            not (first_chapter_url or any(page_rows))
             and not queue
             and normalized_book_candidate_url_for_comparison(abs_url) != normalized_book_candidate_url_for_comparison(book_url)
         ):
             # Retry bookUrl when an explicit tocUrl resolves to a noisy non-catalog page.
-            book_abs = urljoin(runtime_seed.base_url, book_url)
+            book_abs = app_profiles.join_url(runtime_seed.base_url, book_url)
             book_key = f"GET {book_abs} "
             if book_abs and book_key not in visited:
                 queue.insert(0, book_abs)
 
+    if pages_reversed:
+        sample = _toc_sample([row for rows in reversed(page_rows) for row in rows], set(), toc_address)
+        if sample:
+            first_chapter_final_url, first_chapter_url, first_chapter_title = sample[0].page, sample[0].url, sample[0].title
+            _adopt_sample(runtime, sample)
+
     return bool(first_chapter_url), first_chapter_final_url, first_chapter_url, first_chapter_title, pages, first_page_item_count, len(seen_chapter_urls)
+
+
+def _adopt_sample(runtime: RuleRuntime, sample: list[_TocRow]) -> None:
+    first = sample[0]
+    _adopt_first_chapter_runtime(runtime, first.variables, first.runtime, first.url, first.title, first.index, first.count, sample[-1].url)
 
 
 def _adopt_first_chapter_runtime(
@@ -20118,20 +20964,19 @@ def _adopt_first_chapter_runtime(
     runtime.chapter_count = item_count
     runtime.chapter_variable = item_runtime.chapter_variable
     runtime.chapter_active = True
-    if app_profiles.current_app_profile().chapter_put_reaches_content:
-        # R157 (tocContent B image.baidu, js G3 goway): Legado AnalyzeRule.put (:740-749) writes `@put` / java.put into the
-        # chapter (BookChapter.putVariable) while a TOC item is evaluated and BookContent reads it back with `@get` /
-        # java.get. The variables this item wrote (delta vs the toc-page runtime) go to the content-stage runtime; the
-        # synthetic `__chapter.*` binding keys are set above and stay out of it. App 1.1.2: RuleEvaluator `.putVariable`
-        # also calls setChapterVariable while a chapter is bound.
-        baseline = toc_variables
-        delta = {
-            key: value
-            for key, value in (item_runtime.variables or {}).items()
-            if not str(key).startswith("__chapter.") and baseline.get(key) != value
-        }
-        if delta:
-            runtime.variables = {**(runtime.variables or {}), **delta}
+    # R157 (tocContent B sample-bd, js G3 sample-ae): Legado AnalyzeRule.put (:740-749) writes `@put` / java.put into the
+    # chapter (BookChapter.putVariable) while a TOC item is evaluated and BookContent reads it back with `@get` /
+    # java.get. The variables this item wrote (delta vs the toc-page runtime) go to the content-stage runtime; the
+    # synthetic `__chapter.*` binding keys are set above and stay out of it. App: RuleEvaluator `.putVariable`
+    # also calls setChapterVariable while a chapter is bound.
+    baseline = toc_variables
+    delta = {
+        key: value
+        for key, value in (item_runtime.variables or {}).items()
+        if not str(key).startswith("__chapter.") and baseline.get(key) != value
+    }
+    if delta:
+        runtime.variables = {**(runtime.variables or {}), **delta}
 
 
 
@@ -20146,6 +20991,78 @@ def normalized_chapter_url_for_comparison(raw: str) -> str:
         return ""
     url = url.split("#", 1)[0]
     return url.rstrip("/").lower()
+
+
+_APP_LAZY_IMAGE_ATTRIBUTES = ("data-original", "data-src", "data-lazy-src", "data-echo", "data-url", "data-image", "data-img", "src")
+_APP_PLACEHOLDER_IMAGES = frozenset({
+    "lazy-read.gif", "lazy.gif", "loading.gif", "load.gif", "blank.gif", "spacer.gif", "transparent.gif", "close.png", "b-5.png",
+})
+
+
+def app_comic_image_urls(html: str, base_url: str) -> list[str]:
+    """R334 (`comic_page_image_fallback`), BookSourceEngine.extractImagesBySwiftSoup(comicPagesOnly: true) :6210-6287: one URL per `<img>`
+    (lazy-load attributes first), without placeholder / template images."""
+    if "<img" not in (html or "").lower():
+        return []
+    urls: list[str] = []
+    for node in BeautifulSoup(html, "html.parser").find_all("img"):
+        raw = next((value for value in (str(node.get(name) or "").strip() for name in _APP_LAZY_IMAGE_ATTRIBUTES) if value), "")
+        if not raw:
+            continue
+        resolved = app_profiles.join_url(base_url, re.split(r",\{|,%7B", parse_url_options(raw)[0], maxsplit=1, flags=re.I)[0].strip())
+        path = urlparse(resolved).path.lower()
+        if (
+            path.rsplit("/", 1)[-1] in _APP_PLACEHOLDER_IMAGES
+            or "/static/union/images/" in path
+            or ("/template/" in path and ("/img/" in path or "/picture/logo" in path))
+        ):
+            continue
+        if resolved and resolved not in urls:
+            urls.append(resolved)
+    return urls
+
+
+def app_json_image_urls(text: str, base_url: str) -> list[str]:
+    """R334: the image resources of a JSON body (BookSourceEngine.extractImages(fromJSON:) :6289, looksLikeImageResourceURL :6456)."""
+    try:
+        root = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    urls: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for nested in value.values():
+                walk(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                walk(nested)
+        elif isinstance(value, str):
+            candidate = value.strip()
+            low = candidate.lower()
+            if low.startswith("data:image/") or (
+                low.startswith(("http://", "https://", "/"))
+                and re.search(r"\.(?:jpe?g|png|gif|webp|bmp|avif|heic|heif|svg)(?:$|[!?#&])", low)
+            ):
+                resolved = app_profiles.join_url(base_url, candidate)
+                if resolved not in urls:
+                    urls.append(resolved)
+
+    walk(root)
+    return urls
+
+
+_DIRECT_MEDIA_PATH = re.compile(r"\.(m4a|mp3|aac|flac|wav|ogg|opus|m3u8|mp4|m4b)$", re.I)
+
+
+def is_direct_media_url(url: str) -> bool:
+    """BookSourceEngine.isDirectMediaURL: an http(s) address whose path ends in an audio / video file extension."""
+    if not (url or "").lower().startswith("http"):
+        return False
+    try:
+        return bool(_DIRECT_MEDIA_PATH.search(urlparse(url).path))
+    except ValueError:
+        return False
 
 
 def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runtime: RuleRuntime, chapter_url: str, chapter_title: str, book_name: str) -> tuple[bool, str, int]:
@@ -20184,7 +21101,9 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
     pending_urls: list[tuple[str, bool]] = [(chapter_url, True)]
     page_count = 0
     chunks: list[str] = []
+    fetched_pages: list[tuple[int, str]] = []
     last_html = ""
+    runtime.content_refusal = ""
     runtime2 = RuleRuntime(**{
         **runtime.__dict__,
         "book_name": book_name,
@@ -20201,14 +21120,21 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
     seed_runtime_variables_from_url(runtime2, chapter_url)
     first_abs_url, first_options = resolve_url_with_options(chapter_url, runtime2.base_url, runtime2.headers or {})
     if not first_abs_url:
-        first_abs_url = urljoin(runtime2.base_url, chapter_url)
+        first_abs_url = app_profiles.join_url(runtime2.base_url, chapter_url)
+    if is_direct_media_url(first_abs_url):
+        # R334: App getContent hands a media address to the player as it is: no request, no content rule.
+        if _dbg.active():
+            _dbg.emit("info", url=first_abs_url, value="章节地址就是音频 / 视频文件：App 直接播放，不下载、不跑正文规则")
+        return True, first_abs_url, 0
 
     while pending_urls and page_count < 12:
         current_url, should_follow_next = pending_urls.pop(0)
         abs_url, request_options = resolve_url_with_options(current_url, runtime2.base_url, runtime2.headers or {})
         if not abs_url:
             continue
-        request_url = request_url_preserving_typed_data_options(abs_url, request_options)
+        request_url = app_stage_request_url(
+            request_url_preserving_typed_data_options(abs_url, request_options), request_options, runtime2
+        )
         request_method = str(request_options.get("method") or "GET")
         request_body = request_options.get("body") if isinstance(request_options.get("body"), str) else None
         request_charset = request_options.get("charset") if isinstance(request_options.get("charset"), str) else None
@@ -20254,7 +21180,11 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
             if chunks:
                 break
             return False, "", page_count
-        if request_method.upper() == "GET" and not has_request_header(request_headers, "Referer"):
+        if request_method.upper() == "GET" and (
+            not has_request_header(request_headers, "Referer")
+            # R334: the default Referer is not one the source asked for (the App adds it below this check).
+            or (request_headers.get("Referer") == runtime2.source_default_referer)
+        ):
             # App E:9583-9600 (equivalent, kept): a hot-link-protection error page is retried once with the parent
             # directory as Referer; only a `ref=blocked` URL or a title / non-2xx error page triggers it.
             blocked_by_referer = "ref=blocked" in final_url.lower() or is_heuristic_http_error_page(html, status)
@@ -20292,6 +21222,7 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
             if _dbg.active():
                 _dbg.emit("warn", code="login_check", url=final_url)
             return False, final_url, page_count
+        fetched_pages.append((status, html))
         runtime3 = RuleRuntime(**{
             **runtime2.__dict__,
             "source_url": final_url,
@@ -20326,6 +21257,7 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
                 if _dbg.active():
                     _dbg.emit("field", field="title", rule=title_expr, value=parsed_title)
         if str(content_rule.get("webJs") or "").strip():
+            note_app_only(runtime2, app_profiles.APP_ONLY_WEBVIEW)
             transformed = evaluate_rule(str(content_rule.get("webJs") or ""), page_html, runtime3, "json" if is_json_content(page_html) else "html")
             if transformed:
                 page_html = transformed[0]
@@ -20381,6 +21313,16 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
                         page_content = recovered_content
         if _dbg.active():
             _dbg.emit("field", field="content", rule=content_expr, value=page_content[:2000], count=len(page_content))
+        if runtime.source_book_source_type == 2:
+            if not app_comic_image_urls(page_content, runtime3.base_url):
+                page_images = (
+                    app_json_image_urls(page_html, runtime3.base_url) if content_type == "json" else []
+                ) or app_comic_image_urls(page_html, runtime3.base_url)
+                if page_images:
+                    page_content = "\n".join(f'<img src="{html_escape(image_url)}">' for image_url in page_images)
+                    if _dbg.active():
+                        _dbg.emit("info", code="comic_page_images", count=len(page_images), url=final_url,
+                                  value="正文规则没有选中图片：App 对图片书源改取整页图片")
         if is_likely_access_gated_content_preview(page_content):
             if _dbg.active():
                 _dbg.emit("warn", code="access_gated", url=final_url)
@@ -20403,14 +21345,15 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
 
         next_rule = str(content_rule.get("nextContentUrl") or "").strip()
         if next_rule:
-            next_values = legado_string_list_values(evaluate_rule(next_rule, page_html, runtime3, content_type))
+            with _only_the_result_counts(next_rule):
+                next_values = legado_string_list_values(evaluate_rule(next_rule, page_html, runtime3, content_type, scripts_receive_list=True))
             if _dbg.active():
                 _dbg.emit("field", field="nextContentUrl", rule=next_rule, value="\n".join(next_values))
         else:
             next_values = derive_paged_chapter_urls(abs_url, page_html, page_content)
         pending_url_values = {url for url, _ in pending_urls}
         next_candidates: list[str] = []
-        # R159 (rwsk2): Legado BookContent.kt:50-55 / :87-91 stops the nextContentUrl loop at the NEXT CHAPTER's url (CheckSourceService.kt:218 passes
+        # R159 (sample-ac): Legado BookContent.kt:50-55 / :87-91 stops the nextContentUrl loop at the NEXT CHAPTER's url (CheckSourceService.kt:218 passes
         # `toc[1].url ?: toc.first().url`); the App does the same (BookSourceEngine `isNextChapterContentBoundary`). The stem heuristic below cannot
         # see it when the chapters share a numeric stem (`txtread/166_1.html` -> `166_2.html`).
         next_chapter_boundary = ""
@@ -20478,27 +21421,30 @@ def resolve_chapter_content(session: requests.Session, src: dict[str, Any], runt
             # R144a (F8): the App shows the replaced text (BookSourceEngine.swift:9947-9952); a replaceRegex that
             # empties the chapter leaves it empty instead of silently falling back to the pre-replace text.
             merged = replaced
-    if content_rule_blank and not merged and last_html:
+    if content_rule_blank and not merged and last_html and not runtime.chapter_is_volume:
         merged = html_to_visible_text(last_html)
     merged = merged.strip()
     if did_apply_replace_regex:
         merged = apply_legado_content_replace_indent(merged).strip("\r\n")
     if is_likely_access_gated_content_preview(merged):
         return False, merged, page_count
-    if (
-        not merged
-        and runtime.chapter_is_volume
-        and not content_rule_blank
-        and app_profiles.current_app_profile().validation_content_sample_skips_volumes
-    ):
-        # R157 (sfacg, 1.1.2): Legado BookContent.kt:149 throws ContentEmptyException only for a chapter that is NOT a volume, so a
+    if runtime.chapter_is_volume and "<img" not in merged.lower() and not app_profiles.content_text(merged):
+        # R348: the App cleans the markup away (ContentCleaner.cleanMarkup) before it asks whether a chapter is blank, so what `@html`
+        # or `@all` leaves of an empty box is an empty volume too.
+        merged = ""
+        # R157 (sample-e): Legado BookContent.kt:149 throws ContentEmptyException only for a chapter that is NOT a volume, so a
         # volume sample (CheckSourceService.kt:211-215 keeps volumes whose URL is real) with an empty body still passes.
-        return True, merged, page_count
+        # R347: unless what came is a verification, a login, a limit or an error page (the App's own rule, Legado has none).
+        runtime.content_refusal = next(filter(None, (
+            app_profiles.refusal_kind(status, body, chapter_title) for status, body in fetched_pages)), "")
+        if runtime.content_refusal and _dbg.active():
+            _dbg.emit("warn", code="volume_refused", value=app_profiles.REFUSED_VOLUME_NOTES[runtime.content_refusal])
+        return not runtime.content_refusal, merged, page_count
     # R156 (tocContent C): Legado BookContent.kt:149 only rejects a blank content and the App's validation accepts any
     # non-empty trimmed text (`BookSourceValidator` content stage), so a non-blank result of a NON-EMPTY content rule is a
     # usable chapter; the stricter `is_usable_chapter_text` heuristics stay for rule-less content. `_run_content_stage`
     # flags such near-empty passes in the details (`contentNearEmpty`).
-    legado_nonblank = (not content_rule_blank) and bool(re.sub(r"<(?!img)[^>]+>", "", merged).strip())
+    legado_nonblank = (not content_rule_blank) and ("<img" in merged.lower() or bool(app_profiles.content_text(merged)))
     return is_usable_chapter_text(merged) or legado_nonblank or has_meaningful_image_content(merged) or (used_source_regex_resource and bool(merged)), merged, page_count
 
 
@@ -20512,7 +21458,7 @@ def _empty_detail(src: dict[str, Any]) -> dict[str, Any]:
         "ok": False,
         "stages": {"search": False, "detail": False, "toc": False, "content": False},
         "failureReason": "",
-        # R159 (G5, freexiaoshuo): the legado parity comparison files a `download-only source` failure under unsupportedSourceType by this key.
+        # R159 (G5, sample-p): the legado parity comparison files a `download-only source` failure under unsupportedSourceType by this key.
         "bookSourceType": safe_book_source_type(src),
         "detailBookName": "",
         "detailBookAuthor": "",
@@ -20534,21 +21480,11 @@ def _empty_detail(src: dict[str, Any]) -> dict[str, Any]:
         "stabilityPassCount": 0,
         "responseTimeMs": 0,
         "error": "",
-        # R143 App profile bookkeeping (appVerdict is filled when the report is assembled).
-        "appVersion": app_profiles.current_app_version(),
-        "appProfileFeatures": app_profiles.app_profile_sensitivity(src),
+        # appVerdict is filled when the report is assembled.
         "appVerdict": "",
         "suppressedInteractions": [],
         "failureBeforeInteraction": False,
     }
-
-
-def _validated_group_value(src: dict[str, Any], version: str, proven_on_111: bool | None = None) -> str:
-    """bookSourceGroup written for a passed source: MMDD, plus `需1.1.2` for 1.1.2-only passes (R143 S2)."""
-    sensitive = bool(app_profiles.app_profile_sensitivity(src))
-    return ",".join(
-        app_profiles.pass_group_tokens(version, sensitive, proven_on_111, mmdd=current_validation_group_tag())
-    )
 
 
 def _group_source_url(group_key: str, candidates: list[dict[str, Any]]) -> str:
@@ -20558,6 +21494,19 @@ def _group_source_url(group_key: str, candidates: list[dict[str, Any]]) -> str:
         if value:
             return value
     return normalize_book_source_url(group_key)
+
+
+def has_download_address(rule: Any, page: str, runtime: RuleRuntime) -> bool:
+    """App resolveBookInfoDownloadURLs: a file source needs an address to download from, else its detail page fails."""
+    if not str(rule or "").strip():
+        return False
+    values = evaluate_rule(str(rule), page, runtime, "json" if is_json_content(page) else "html", scripts_receive_list=True)
+    return any(substitute_variable_references(value, runtime).strip() for value in legado_string_list_values(values))
+
+
+def _app_check_ends_after_detail(src: dict[str, Any]) -> bool:
+    """R334: validateCandidate stops after the detail page for a file source (`source.bookSourceType != 3` guard, :3160)."""
+    return safe_book_source_type(src) == 3
 
 
 def is_download_only_file_source(src: dict[str, Any]) -> bool:
@@ -20572,55 +21521,6 @@ def is_download_only_file_source(src: dict[str, Any]) -> bool:
     except Exception:
         source_type = 0
     return (source_type == 3 or has_download_urls) and has_download_urls and not has_toc_rule and not has_content_rule
-
-
-def source_requires_interactive_verification(src: dict[str, Any]) -> bool:
-    """Return true when full validation requires user-driven browser/captcha UI.
-
-    The CLI cannot safely invent a captcha answer or claim a browser challenge
-    was completed. Such a source may be valid in Readori, but it must not enter
-    the automatically certified output until its complete chain is replayed
-    with an explicit verification result.
-    """
-
-    # Only inspect fields executed by the automatic search -> content replay.
-    # loginUrl/loginUi describe optional, user-invoked account and settings
-    # actions. Including them made aggregation sources with browser login
-    # buttons fail before their public rule chain was attempted at all.
-    executable_fields: list[Any] = [
-        src.get("searchUrl"),
-        src.get("exploreUrl"),
-        src.get("loginCheckJs"),
-        src.get("ruleSearch"),
-        src.get("ruleExplore"),
-        src.get("ruleBookInfo"),
-        src.get("ruleToc"),
-        src.get("ruleContent"),
-    ]
-
-    def strings(value: Any) -> Iterable[str]:
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, dict):
-            for nested in value.values():
-                yield from strings(nested)
-        elif isinstance(value, list):
-            for nested in value:
-                yield from strings(nested)
-
-    script = "\n".join(text for field in executable_fields for text in strings(field)).lower()
-    if re.search(r"\b(?:getverificationcode|openurl)\s*\(", script) is not None:
-        return True
-
-    # loginCheckJs is executed for every response, so a browser await there is
-    # an unconditional validation dependency. Other rule fields frequently
-    # contain guarded browser fallbacks for comments, paid chapters, or a
-    # specific provider; classifying the whole source from their mere presence
-    # prevented ordinary public branches from ever being replayed. Those paths
-    # are instead rejected later when the selected result actually resolves to
-    # browser-deferred content.
-    login_check_script = "\n".join(strings(src.get("loginCheckJs"))).lower()
-    return re.search(r"\bstartbrowserawait\s*\(", login_check_script) is not None
 
 
 def is_webview_or_paid_content_source(src: dict[str, Any], chapter_url: str) -> bool:
@@ -20751,6 +21651,7 @@ def quick_scan_single_source(src: dict[str, Any]) -> tuple[bool, dict[str, Any] 
         _dbg.set_stage("quick-scan")
         _dbg.emit("begin")
     begin_debug_errors()
+    begin_app_limit_marks()
     begin_xml_element_scope()
     passed, seed, detail = _quick_scan_single_source(src, holder)
     attach_debug_errors(detail)
@@ -20760,6 +21661,7 @@ def quick_scan_single_source(src: dict[str, Any]) -> tuple[bool, dict[str, Any] 
                   data={"failureReason": str(detail.get("failureReason") or ""), "error": str(detail.get("error") or "")})
     state = holder.get("state")
     apply_interaction_state_to_detail(detail, state)
+    attach_app_only_reasons(detail, state)
     if seed is not None and isinstance(state, dict):
         # validate_single_source restores it, so interactions blocked during quick scan survive into full validation.
         seed["interactionState"] = copy.deepcopy(state)
@@ -20782,28 +21684,20 @@ def _quick_scan_single_source(
     # R143: rules are evaluated on the App's decoded view of the record (A2); output keeps the original record.
     src, decode_error = app_profiles.app_decode_view(original)
     started = time.perf_counter()
-    if not src.get("enabled", True):
-        detail["failureReason"] = "disabled"
-        return False, None, detail
     if decode_error:
         detail["failureReason"] = app_profiles.APP_IMPORT_REJECTED_REASON
         detail["error"] = decode_error
-        return False, None, detail
-    if not app_profiles.current_app_profile().interaction_runtime_verdict_only and source_requires_interactive_verification(src):
-        detail["failureReason"] = "interactive verification required"
-        detail["error"] = "source requires getVerificationCode/startBrowserAwait/openUrl user input"
-        detail["staticInteractionKinds"] = app_profiles.static_interaction_kinds(original)
         return False, None, detail
     base_url = effective_base_url(str(src.get("bookSourceUrl") or ""))
     if not has_valid_base_url(base_url) and not source_has_absolute_entry_point(src):
         detail["failureReason"] = "invalid base url"
         return False, None, detail
-    search_rule = src.get("ruleSearch") if isinstance(src.get("ruleSearch"), dict) else {}
-    explore_rule = src.get("ruleExplore") if isinstance(src.get("ruleExplore"), dict) else {}
-    has_search = bool(str(src.get("searchUrl") or "").strip()) and bool(str(search_rule.get("bookList") or "").strip())
-    has_explore = bool(str(src.get("exploreUrl") or "").strip()) and has_effective_explore_book_list(src)
+    # R334: only the entry URLs count. A source with neither cannot be searched or browsed, yet the App has nothing to fail and calls it a pass.
+    has_search = bool(str(src.get("searchUrl") or "").strip())
+    has_explore = bool(str(src.get("exploreUrl") or "").strip())
     if not has_search and not has_explore:
         detail["failureReason"] = "missing search/explore rule"
+        detail["appOnlyReasons"] = [app_profiles.APP_ONLY_NO_ENTRY]
         return False, None, detail
 
     runtime = make_runtime(src)
@@ -20817,39 +21711,18 @@ def _quick_scan_single_source(
     # itself (`connectivity` is set when it returns a book).
     try:
         ensure_source_validation_time_remaining()
-        # Quick scan does not turn source-script errors into failures (the full chain does), with one exception:
-        # a startBrowserAwait the App's bulk validation blocks throws "验证结果为空" out of the search stage, so the
-        # search must fail here as well; otherwise heuristic book detection would pass a source the App marks
-        # js失效 / needs interaction.
+        # A script error of the search stage fails the source, as in the full chain (js失效): its result is final (R334), and a
+        # startBrowserAwait that the App's bulk validation blocks ("验证结果为空") arrives here too.
         stage_sink = begin_script_error_stage(runtime)
         book_urls, search_base = _fetch_first_book_candidates(session, src, runtime)
         runtime.script_error_sink = None
-        blocked_error = next(
-            (
-                str(entry.get("message") or "")
-                for entry in stage_sink
-                if entry.get("kind") == "error" and BLOCKED_BROWSER_AWAIT_MESSAGE in str(entry.get("message") or "")
-            ),
-            "",
-        )
-        if blocked_error:
-            detail["error"] = blocked_error
-            detail["scriptError"] = blocked_error
+        script_error = next((str(entry.get("message") or "") for entry in stage_sink if entry.get("kind") == "error"), "")
+        if script_error:
+            detail["error"] = script_error
+            detail["scriptError"] = script_error
             detail["failureReason"] = "js error"
             detail["failureGroup"] = "js失效"
             detail["failedStage"] = "search"
-            detail["responseTimeMs"] = int((time.perf_counter() - started) * 1000)
-            return False, None, detail
-        if book_urls and (runtime.variables or {}).get("__exploreFailed") == "1":
-            explore_script_error = str((runtime.variables or {}).get("__exploreScriptError") or "")
-            if explore_script_error:
-                detail["error"] = explore_script_error
-                detail["scriptError"] = explore_script_error
-                detail["failureReason"] = "js error"
-                detail["failureGroup"] = "js失效"
-                detail["failedStage"] = "explore"
-            else:
-                _mark_explore_failed(detail)
             detail["responseTimeMs"] = int((time.perf_counter() - started) * 1000)
             return False, None, detail
         if not book_urls:
@@ -20857,14 +21730,13 @@ def _quick_scan_single_source(
                 detail["failureReason"] = "webView/paid content"
                 detail["error"] = "search page requires browser challenge"
             else:
-                detail["failureReason"] = "no search/explore result"
-                if not attach_rate_limited_error(detail, runtime, "search"):
-                    attach_network_error(detail, "search")
-                if (runtime.variables or {}).get("__exploreOnlyRescue") == "1":
-                    detail["error"] = "search returned no usable result (App marks 搜索失效); a working discovery entry does not rescue it"
+                _mark_search_failed(detail, runtime)
+            if runtime.search_unsettled:
+                detail["quickScan"]["unsettled"] = True
             detail["responseTimeMs"] = int((time.perf_counter() - started) * 1000)
             return False, None, detail
         first_book_url = str(book_urls[0])
+        note_search_keyword(detail, runtime, src)
         detail["stages"]["search"] = True
         detail["quickScan"]["searchEntry"] = True
         detail["quickScan"]["connectivity"] = True
@@ -20878,10 +21750,9 @@ def _quick_scan_single_source(
             "variables": dict(runtime.variables or {}),
             "cookies": requests.utils.dict_from_cookiejar(session.cookies),
             "searchBookAuthor": runtime.validation_book_author,
+            "searchKeyword": runtime.search_keyword,
             # R158 (H): the selected search item's SearchBook fields reach the full chain's Book binding
             "bookState": {key: str(getattr(runtime, key, "") or "") for key in _SELECTED_BOOK_STATE_KEYS},
-            # R151 (E1): the discovery candidate (App `.discovery`), so the full chain runs it without re-fetching discovery.
-            "exploreCandidate": copy.deepcopy(runtime.explore_candidate) if isinstance(runtime.explore_candidate, dict) else None,
             "quickDetail": detail,
         }
         detail["ok"] = True
@@ -20893,6 +21764,29 @@ def _quick_scan_single_source(
         detail["failureReason"] = "exception"
         detail["responseTimeMs"] = int((time.perf_counter() - started) * 1000)
         return False, None, detail
+
+
+def _mark_search_failed(detail: dict[str, Any], runtime: RuleRuntime) -> None:
+    detail["failureReason"] = "no search/explore result"
+    if runtime.search_interval_seconds:
+        # R340: the site did not carry out the search. Still 搜索失效 (Legado sees no book), but it says why.
+        detail["searchInterval"] = runtime.search_interval_seconds
+        if runtime.search_needs_user:
+            detail["searchNeedsUser"] = True
+        detail["hint"] = detail["error"] = app_profiles.search_interval_note(runtime.search_interval_seconds, runtime.search_needs_user)
+        return
+    if not attach_rate_limited_error(detail, runtime, "search"):
+        attach_network_error(detail, "search")
+    if (runtime.variables or {}).get("__exploreOnlyRescue") == "1":
+        detail["error"] = "search returned no usable result (App marks 搜索失效); a working discovery entry does not rescue it"
+
+
+def note_search_keyword(detail: dict[str, Any], runtime: RuleRuntime, src: dict[str, Any]) -> None:
+    """R340: the word that found the book, when it is not the source's own: the App says so, and a repair goes on with it."""
+    if runtime.search_keyword:
+        rule = src.get("ruleSearch") if isinstance(src.get("ruleSearch"), dict) else {}
+        detail["searchKeyword"] = runtime.search_keyword
+        detail["searchNote"] = f"搜索「{app_validation_keywords(rule.get('checkKeyWord'))[0]}」0 本，换「{runtime.search_keyword}」搜到了"
 
 
 def _run_detail_stage(
@@ -20938,7 +21832,14 @@ def _run_toc_stage(
         _dbg.emit("begin", url=toc_url or book_url, **begin_extra)
     stage_sink = begin_script_error_stage(runtime)
     result = resolve_toc_source(session, src, runtime, book_url, toc_url or book_url, first_page_only=not FULL_TOC_WALK)
+    if not result[0] and not runtime.toc_request_failed and toc_url in ("", book_url):
+        # R337, BookSourceValidator.isRemovedBook: an empty table of contents on the detail page itself, which only says 「已下架」.
+        runtime.sample_removed = app_profiles.is_removed_book_page(200, runtime.detail_page_body)
     finish_script_error_stage(runtime, stage_sink, detail, stage)
+    if result[0] and runtime.toc_may_be_incomplete:
+        detail["tocNote"] = app_profiles.INCOMPLETE_TOC_NOTE  # still a pass
+        if _dbg.active():
+            _dbg.emit("warn", code="toc_incomplete", value=app_profiles.INCOMPLETE_TOC_NOTE)
     if _dbg.active():
         _dbg.emit("end", ok=bool(result[0]), count=result[6], value=result[3] or "")
     return result
@@ -20965,7 +21866,16 @@ def _run_content_stage(
     stage_sink = begin_script_error_stage(runtime)
     result = resolve_chapter_content(session, src, runtime, chapter_url, chapter_title, book_name)
     finish_script_error_stage(runtime, stage_sink, detail, stage)
-    if result[0] and not is_usable_chapter_text(result[1] or "") and not has_meaningful_image_content(result[1] or ""):
+    if result[0] and app_profiles.is_retired_client_notice(html_to_visible_text(result[1])) and not has_meaningful_image_content(result[1]):
+        # R337: 「版本过低，已停止使用，请升级」 is not a chapter.
+        detail["error"] = app_profiles.RETIRED_CLIENT_NOTICE
+        result = (False, *result[1:])
+    if runtime.content_refusal:
+        detail["contentRefusal"] = runtime.content_refusal
+        detail["error"] = app_profiles.REFUSED_VOLUME_NOTES[runtime.content_refusal]
+    elif result[0] and not result[1] and runtime.chapter_is_volume:
+        detail["contentNote"] = app_profiles.EMPTY_VOLUME_NOTE
+    elif result[0] and not is_usable_chapter_text(result[1] or "") and not has_meaningful_image_content(result[1] or ""):
         # R156 (tocContent C): accepted only because the content rule produced non-blank text (Legado / App accept any).
         detail["contentNearEmpty"] = True
         detail["contentNearEmptyChars"] = len(re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", result[1] or "")))
@@ -20977,6 +21887,72 @@ def _run_content_stage(
 EXPLORE_CANDIDATE_LABEL = "发现候选"
 
 
+SECOND_SAMPLE_SHARE = (0.9, 0.5)  # nextSampleSeconds: of the time that is left; half of it when another entry has to be checked after this
+
+
+def _second_sample(
+    session: requests.Session,
+    src: dict[str, Any],
+    runtime: RuleRuntime,
+    detail: dict[str, Any],
+    before: dict[str, Any],
+    mode: str,
+    has_more_entries: bool,
+    check: Callable[[RuleRuntime, str, dict[str, Any]], bool],
+) -> RuleRuntime | None:
+    """R337, BookSourceValidator.nextSample: the first book of an entry is gone (`runtime.sample_removed`), which says nothing about the rules.
+    Ask the entry (`mode`) once more and check its second book, with a runtime of its own, in what is left of the source's time.
+
+    `check(runtime, book_url, detail)` runs the chain on a fresh copy of the detail (`before`). When its result counts, `detail` becomes that
+    copy and the new runtime is returned. None: no other book, gone as well, or not enough time - the first book's result stands."""
+    deadline = getattr(_thread_local, "source_validation_deadline", None)
+    seconds = _next_sample_seconds(has_more_entries)
+    if seconds is None:
+        return None
+    second_runtime = make_runtime(src)
+    second_runtime.interaction_state = runtime.interaction_state
+    second_detail = copy.deepcopy(before)
+    reasons = stash_app_only(runtime)
+    second_only, first_only = _SECOND_CANDIDATE.set(True), _FIRST_CANDIDATE_ONLY.set(True)
+    counts = False
+    try:
+        if deadline is not None:
+            _thread_local.source_validation_deadline = time.monotonic() + seconds
+        book_urls: list[str] = []
+        try:
+            book_urls, _base = fetch_book_candidates(
+                session, src, second_runtime, modes=(mode,), keywords=[runtime.search_keyword] if runtime.search_keyword else None
+            )
+            second_runtime.search_keyword = runtime.search_keyword
+        except SourceValidationDeadlineExceeded:
+            raise
+        except Exception as error:  # the first book's result stands
+            note_debug_error("second sample", error)
+        finally:
+            _SECOND_CANDIDATE.reset(second_only)
+            _FIRST_CANDIDATE_ONLY.reset(first_only)
+        if book_urls:
+            second_detail["replacedSample"] = app_profiles.REPLACED_SAMPLE_NOTE
+            try:
+                passed = check(second_runtime, book_urls[0], second_detail)
+            except SourceValidationDeadlineExceeded:
+                raise
+            except Exception:
+                counts = True  # a script error is a result, like any other
+                raise
+            counts = passed or not (second_runtime.sample_removed or _time_is_up())
+    except SourceValidationDeadlineExceeded:
+        pass
+    finally:
+        _thread_local.source_validation_deadline = deadline
+        if counts:
+            detail.clear()
+            detail.update(second_detail)
+        elif isinstance(runtime.interaction_state, dict):
+            runtime.interaction_state["appOnly"] = reasons
+    return second_runtime if counts else None
+
+
 def _run_explore_candidate_chain(
     session: requests.Session,
     src: dict[str, Any],
@@ -20984,9 +21960,40 @@ def _run_explore_candidate_chain(
     candidate: dict[str, Any],
     detail: dict[str, Any],
 ) -> bool:
+    """`_check_explore_candidate`, with the category's second book when the first one is gone (`_second_sample`)."""
+    before = copy.deepcopy(detail)
+    checked = dict(candidate)
+    results: list[bool] = []
+    failed = _check_explore_candidate(session, src, runtime, checked, detail)
+    if not failed or not checked.get("removed"):
+        return failed
+
+    def check(second_runtime: RuleRuntime, book_url: str, second_detail: dict[str, Any]) -> bool:
+        second = {"bookUrl": book_url, "variables": second_runtime.variables, "author": second_runtime.validation_book_author}
+        for name in _SELECTED_BOOK_STATE_KEYS:
+            if getattr(second_runtime, name):
+                second["variables"] = {**(second["variables"] or {}), "__" + name: getattr(second_runtime, name)}
+        passed = not _check_explore_candidate(session, src, second_runtime, second, second_detail)
+        second_runtime.sample_removed = bool(second.get("removed"))
+        second_detail["exploreCandidate"]["replacedSample"] = second_detail.pop("replacedSample")
+        results.append(passed)
+        return passed
+
+    if _second_sample(session, src, runtime, detail, before, "explore", False, check) is None:
+        return True
+    return not results[0]
+
+
+def _check_explore_candidate(
+    session: requests.Session,
+    src: dict[str, Any],
+    runtime: RuleRuntime,
+    candidate: dict[str, Any],
+    detail: dict[str, Any],
+) -> bool:
     """R151 (E1): the App validates EVERY candidate (search AND discovery) through detail -> first TOC -> first chapter
-    (BookSourceValidator.validateCandidate); a failing discovery candidate fails the whole source. Returns True when the
-    discovery candidate FAILED (the failure is already written into `detail`).
+    (BookSourceValidator.validateCandidate). Returns True when the discovery candidate FAILED (the failure is already
+    written into `detail`).
 
     * Dedupe (appendCandidate): a discovery book whose lower-cased URL part equals the search book reuses its result.
     * The candidate runs on its own runtime built from the source (not the search book's bound state) with the
@@ -21010,6 +22017,7 @@ def _run_explore_candidate_chain(
         "contentPreviewChars": 0,
     }
     detail["exploreCandidate"] = info
+    app_only_before = stash_app_only(runtime)
     ex_runtime = make_runtime(src)
     ex_runtime.interaction_state = runtime.interaction_state
     variables = candidate.get("variables")
@@ -21026,6 +22034,7 @@ def _run_explore_candidate_chain(
         info["bookUrl"] = book_url
 
     def fail(reason: str, group: str, stage: str, error: str = "") -> bool:
+        candidate["removed"] = ex_runtime.sample_removed
         info["failureReason"] = reason
         detail["failureReason"] = reason
         detail["failureGroup"] = group
@@ -21050,6 +22059,9 @@ def _run_explore_candidate_chain(
         # R157 (tocContent E): Legado BookInfo.kt:76-78 keeps the search / explore author unless the detail author is non-empty.
         ex_runtime.book_author = (ex_runtime.validation_book_author or "").strip()
     ex_runtime.book_url = book_url
+    if _app_check_ends_after_detail(src):
+        restore_app_only(runtime, app_only_before)
+        return False
     toc_ok, _toc_final_url, chapter_url, chapter_title, _pages, _first_page, _unique = _run_toc_stage(
         session, src, ex_runtime, detail, book_url, normalized_toc_url, stage="explore toc", label=EXPLORE_CANDIDATE_LABEL
     )
@@ -21065,6 +22077,7 @@ def _run_explore_candidate_chain(
     if not content_ok:
         return fail("explore content failed", "发现正文失效", "explore content")
     info["stages"]["content"] = True
+    restore_app_only(runtime, app_only_before)
     return False
 
 
@@ -21072,24 +22085,170 @@ def _mark_explore_failed(detail: dict[str, Any]) -> None:
     """R147 (task 2): search passed but the discovery entry returned no book - the App's `发现失效` (a failure group)."""
     detail["failureReason"] = "explore failed"
     detail["failureGroup"] = "发现失效"
-    detail["error"] = "search passed but the discovery entry returned no book (App marks 发现失效 and the source fails)"
-    # R159 (G5, kanman): a discovery request that died on the transport (expired certificate, reset, DNS) is a network failure, not a rule one;
-    # the failure group stays 发现失效 and the verdict still fails (the App fails the host too).
-    attach_network_error(detail, "explore", transport_only=True)
+    detail["error"] = "the discovery entry returned no book"
+    # R159 (G5, sample-s): a discovery request that died on the transport (expired certificate, reset, DNS) is a network failure, not a rule one.
+    if attach_network_error(detail, "explore", transport_only=True):
+        detail["failureGroup"] = "网站失效"  # R334: doCheckSource files a thrown discovery error under classifyError, not 发现失效
+        detail["error"] = str((detail.get("networkError") or {}).get("message") or detail.get("error") or "")
+
+
+def _check_discovery(session: requests.Session, src: dict[str, Any], runtime: RuleRuntime, detail: dict[str, Any], search_book_url: str) -> bool:
+    """R339: the discovery of a source whose search book could be read (App doCheckSource). True: it works, or there is no category to open.
+
+    Otherwise the source can still be read: `detail["discoveryFailure"]` = {group, cause, reason, unfinished, login} (App
+    applyReadableDiscoveryFailure) and `app_verdict` says "readable"; the same goes for a discovery that worked here in a way that says
+    nothing about the App (`appOnlyReasons`: a web view, a page over 2 MB), with "appOnly" set. Only a login the discovery asked for leaves it out: that source is
+    「需要登录/验证」 (applySuppressedInteraction)."""
+    state = runtime.interaction_state if isinstance(runtime.interaction_state, dict) else {}
+    kinds_before = list(state.get("kinds") or [])
+    if state:
+        state["kinds"] = []
+    entry_runtime = make_runtime(src)  # the App's discovery book is an independent SearchBook with its own request context
+    entry_runtime.interaction_state = runtime.interaction_state
+    works = unfinished = False
+    detail.pop("exploreCandidate", None)
+    try:
+        if _dbg.active():
+            _dbg.set_stage("explore")
+        ensure_source_validation_time_remaining()
+        stage_sink = begin_script_error_stage(entry_runtime)
+        book_urls, _base = _fetch_first_book_candidates(session, src, entry_runtime, modes=("explore",))
+        finish_script_error_stage(entry_runtime, stage_sink, detail, "explore")
+        if book_urls:
+            candidate = dict(entry_runtime.explore_candidate or {})
+            # BookSourceValidator.appendCandidate: candidates are keyed by the lower-cased trimmed URL part of `url,{options}`; a
+            # discovery book equal to the search book reuses its result (no second chain).
+            key = candidate_url_key(str(book_urls[0]))
+            candidate["reused"] = bool(key) and key == candidate_url_key(search_book_url)
+            works = not _run_explore_candidate_chain(session, src, runtime, candidate, detail)
+        elif entry_runtime.explore_link_empty:
+            works = True
+        else:
+            _mark_explore_failed(detail)
+            if explore_was_refused():
+                note_app_only(runtime, app_profiles.APP_ONLY_BLOCKED)
+    except SourceValidationDeadlineExceeded:
+        unfinished = True
+    except RuleScriptError as exc:
+        entry_runtime.script_error_sink = None
+        detail.update(failureReason="js error", failureGroup="js失效", error=str(exc), scriptError=str(exc))
+    except Exception as exc:  # noqa: BLE001 - whatever breaks here, the source can be read
+        note_debug_error("discovery", exc)
+        detail.update(failureReason="explore failed", failureGroup="发现失效", error=str(exc))
+    asked_for_login = bool(state.get("kinds"))
+    if state:
+        state["kinds"] = list(dict.fromkeys([*kinds_before, *state["kinds"]]))
+    if asked_for_login and (signals := getattr(_thread_local, "access_signals", None)) is not None:
+        signals.add("login")
+    if works:
+        note_app_limits(runtime)
+        reasons = app_only_reasons(runtime)
+        if not reasons or asked_for_login or not (detail.get("stages") or {}).get("content"):
+            return True
+        detail.update(failureReason=app_profiles.NEEDS_APP_CHECK_REASON, failureGroup="发现失效",
+                      error="发现以 App 为准：" + "；".join(app_profiles.APP_ONLY_REASON_ZH.get(item, item) for item in reasons))
+        detail["discoveryFailure"] = {
+            "group": "发现失效", "cause": "", "reason": app_profiles.NEEDS_APP_CHECK_REASON, "unfinished": False,
+            "login": bool(kinds_before), "appOnly": True,
+        }
+        if _dbg.active():
+            _dbg.set_stage("explore")
+            _dbg.emit("warn", code="explore_app_only", value=f"可以阅读：搜索到正文都正常；{detail['error']}")
+        return False
+    network = detail.get("networkError")
+    unfinished = unfinished or (_time_is_up() and isinstance(network, dict) and network.get("category") == "timed out")
+    stages = (detail.get("exploreCandidate") or {}).get("stages") or {}
+    reached = "发现正文失效" if stages.get("toc") else "发现目录失效" if stages.get("detail") else "发现失效"
+    if not (detail.get("stages") or {}).get("content"):
+        if unfinished:  # a source for downloads: the App's check never opened a chapter, so nothing says it can be read
+            detail.update(failureReason="full-validation timeout", failureGroup="校验超时")
+        return False
+    if unfinished:
+        detail.update(failureReason="explore unfinished", failureGroup="校验超时", error="the time was up before the discovery was checked")
+    elif asked_for_login:
+        return False
+    cause = str(detail.get("failureGroup") or "网站失效")
+    detail["discoveryFailure"] = {
+        "group": cause if cause in app_profiles.DISCOVERY_FAILURE_GROUPS else reached, "cause": cause,
+        "reason": str(detail["failureReason"]), "unfinished": unfinished, "login": bool(kinds_before) and not unfinished,
+    }
+    detail["failureGroup"] = detail["discoveryFailure"]["group"]
+    if _dbg.active():
+        _dbg.set_stage("explore")
+        _dbg.emit("warn", code="explore_failed", value=f"可以阅读，{detail['failureGroup']}：搜索到正文都正常，只有发现出错")
+    return False
+
+
+def discovery_ran_out_of_time(detail: dict[str, Any] | None) -> bool:
+    """R339 (isDiscoveryRecheckCandidate): the source can be read, and its discovery only failed for lack of time."""
+    failure = (detail or {}).get("discoveryFailure")
+    network = (detail or {}).get("networkError")
+    return isinstance(failure, dict) and (
+        failure.get("unfinished") is True or (isinstance(network, dict) and network.get("category") == "timed out")
+    )
+
+
+_DISCOVERY_FAILURE_FIELDS = (
+    "discoveryFailure", "failureGroup", "networkError", "error", "scriptError", "failedStage", "appOnlyReasons", "exploreCandidate",
+)
+
+
+def recheck_discovery(src: dict[str, Any], detail: dict[str, Any]) -> dict[str, Any] | None:
+    """R339 (mergingDiscoveryRetry): try only the discovery of a readable source again. The detail of a pass when it works now; None when
+    the result stands - it failed again, asked for a login, had no category to open, or only the App can tell. Never a worse result."""
+    view, decode_error = app_profiles.app_decode_view(src)
+    if decode_error:
+        return None
+    begin_debug_errors()
+    begin_app_limit_marks()
+    begin_xml_element_scope()
+    checked = copy.deepcopy(detail)
+    for name in _DISCOVERY_FAILURE_FIELDS:
+        checked.pop(name, None)
+    started = time.perf_counter()
+    runtime = make_runtime(view)
+    works = _check_discovery(make_source_session(view), view, runtime, checked, "")
+    note_app_limits(runtime)
+    if not works or not checked.get("exploreCandidate") or app_only_reasons(runtime):
+        return None
+    checked.update(ok=True, failureReason="", responseTimeMs=int((time.perf_counter() - started) * 1000))
+    return checked
+
+
+def note_slow_search(detail: dict[str, Any], candidates: list[dict[str, Any]]) -> None:
+    """R339 (appendSlowSiteHint): the check of the search ran out of time, which may only mean that the site is slow. Still a failure."""
+    if any(str(source.get("searchUrl") or "").strip() for source in candidates) and ran_out_of_time(detail):
+        detail["hint"] = app_profiles.SLOW_SITE_HINT
+
+
+def quick_scan_is_final(detail: dict[str, Any] | None) -> bool:
+    """R334: the quick scan already ran the App's search (or, without one, its discovery) to a certain result (not a timeout). Repeating it
+    would only send the same requests again, and a site with a search interval would refuse the second search."""
+    quick = (detail or {}).get("quickScan")
+    return isinstance(quick, dict) and quick.get("final") is True
+
+
+def _time_is_up() -> bool:
+    deadline = getattr(_thread_local, "source_validation_deadline", None)
+    return deadline is not None and deadline - time.monotonic() <= 0.25
 
 
 def quick_scan_group(url: str, candidates: list[dict[str, Any]]) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
     last_detail: dict[str, Any] | None = None
+    certain = True  # every variant failed for a reason of its own; one that was cut off or broke down may still work in the full check
     for src in candidates:
         ensure_source_validation_time_remaining()
         passed, seed, detail = quick_scan_single_source(src)
         last_detail = detail
+        certain = certain and not detail["quickScan"].pop("unsettled", False) and detail.get("failureReason") != "exception" and not ran_out_of_time(detail) and not _time_is_up()
         if passed and seed is not None:
             normalized = normalize_book_source_url(str(src.get("bookSourceUrl") or url))
             detail["bookSourceUrl"] = normalized
             return normalized, seed, detail
     if last_detail is not None:
         last_detail["bookSourceUrl"] = _group_source_url(url, candidates)
+        if certain:
+            last_detail["quickScan"]["final"] = True
         return url, None, last_detail
     fallback_name = str(candidates[0].get("bookSourceName") or "") if candidates else ""
     return url, None, _quick_scan_detail({"bookSourceName": fallback_name, "bookSourceUrl": _group_source_url(url, candidates)})
@@ -21104,6 +22263,7 @@ def validate_single_source(
         _dbg.set_stage("full-validation")
         _dbg.emit("begin")
     begin_debug_errors()
+    begin_app_limit_marks()
     begin_xml_element_scope()
     outcome, merged, detail = _validate_single_source(src, quick_seed, holder)
     attach_debug_errors(detail)
@@ -21112,7 +22272,112 @@ def validate_single_source(
         _dbg.emit("end", ok=bool(outcome.passed), value=str(detail.get("failureReason") or ""),
                   data={"failureReason": str(detail.get("failureReason") or ""), "error": str(detail.get("error") or "")})
     apply_interaction_state_to_detail(detail, holder.get("state"))
+    attach_app_only_reasons(detail, holder.get("state"))
+    if app_profiles.app_verdict(detail, outcome.passed) in ("invalid", "timeout"):
+        note_slow_search(detail, [src])
     return outcome, merged, detail
+
+
+@dataclass
+class _CheckedSample:
+    """What the checks after the search know about the sample book (the facts a passing source is reported with)."""
+    book_url: str
+    name: str = ""
+    toc_url: str = ""
+    toc_final_url: str = ""
+    toc_pages: int = 0
+    toc_first_page: int = 0
+    toc_unique_chapters: int = 0
+    content_pages: int = 0
+    has_text: bool = False
+
+
+def _check_search_candidate(
+    session: requests.Session,
+    src: dict[str, Any],
+    runtime: RuleRuntime,
+    detail: dict[str, Any],
+    first_book_url: str,
+    start: float,
+) -> tuple[ValidationOutcome | None, _CheckedSample]:
+    """Detail -> table of contents -> first chapter of the book an entry found. The outcome is None when everything worked; otherwise the
+    failure is already in `detail` and `runtime.sample_removed` tells whether the book is just gone."""
+    sample = _CheckedSample(first_book_url)
+    detail["sampleBookUrl"] = first_book_url
+    recovered_detail_url = recover_book_detail_url_from_reader_candidate(session, runtime, first_book_url)
+    if recovered_detail_url:
+        detail["originalSampleBookUrl"] = first_book_url
+        first_book_url = recovered_detail_url
+        detail["sampleBookUrl"] = first_book_url
+        sample.book_url = first_book_url
+    ok, name, toc_url, detail_error = _run_detail_stage(session, src, runtime, detail, first_book_url)
+    normalized_toc_url = (toc_url or "").strip()
+    if not ok:
+        detail["failureReason"] = "detail failed"
+        detail["error"] = detail_error or ""
+        attach_network_error(detail, "detail")
+        detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
+        return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url), sample
+    sample.name, sample.toc_url = name, normalized_toc_url
+    detail["stages"]["detail"] = True
+    detail["detailBookName"] = name
+    detail["detailBookAuthor"] = (runtime.book_author or runtime.validation_book_author or "").strip()
+    detail["detailTocUrl"] = normalized_toc_url
+    runtime.book_name = name
+    if not (runtime.book_author or "").strip():
+        # R157 (tocContent E sample-x): Legado BookInfo.kt:76-78 keeps the search author unless the detail author is non-empty.
+        runtime.book_author = (runtime.validation_book_author or "").strip()
+    runtime.book_url = first_book_url
+    file_source = _app_check_ends_after_detail(src)
+    if file_source:
+        detail["checkedStages"] = ["search", "detail"]
+        toc_ok, toc_final_url, first_chapter_url, first_chapter_title, toc_pages, toc_first_page, toc_unique_chapters = (
+            True, normalized_toc_url, "", "", 0, 0, 0
+        )
+    else:
+        toc_ok, toc_final_url, first_chapter_url, first_chapter_title, toc_pages, toc_first_page, toc_unique_chapters = _run_toc_stage(
+            session, src, runtime, detail, first_book_url, normalized_toc_url
+        )
+    sample.toc_final_url, sample.toc_pages, sample.toc_first_page, sample.toc_unique_chapters = (
+        toc_final_url, toc_pages, toc_first_page, toc_unique_chapters
+    )
+    detail["tocFirstPageItemCount"] = toc_first_page
+    detail["tocPagesWalked"] = toc_pages
+    detail["tocUniqueChapterCount"] = toc_unique_chapters
+    if not toc_ok:
+        detail["failureReason"] = "toc failed"
+        attach_network_error(detail, "toc")
+        detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
+        return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), sample
+    detail["stages"]["toc"] = not file_source
+    detail["firstChapterTitle"] = first_chapter_title
+    content_ok, content_preview, content_pages = (True, "", 0) if file_source else _run_content_stage(
+        session, src, runtime, detail, first_chapter_url, first_chapter_title, name or str(src.get("bookSourceName") or "")
+    )
+    sample.content_pages, sample.has_text = content_pages, bool(content_preview)
+    detail["contentPages"] = content_pages
+    detail["contentPreviewChars"] = min(len(content_preview), 50_000) if content_preview else 0
+    if not content_ok and (runtime.variables or {}).get("__contentRuleEmpty") == "1":
+        # R144a (F7): ruleContent.content is empty, so the App would show the chapter URL itself.
+        detail["failureReason"] = "content rule empty"
+        detail["error"] = "ruleContent.content is empty: the App returns the chapter URL as the text"
+        detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
+        return ValidationOutcome(False, reason="content rule empty", response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), sample
+    if not content_ok:
+        if detail.get("error") != app_profiles.RETIRED_CLIENT_NOTICE and (
+            is_webview_or_paid_content_source(src, first_chapter_url)
+            or is_likely_browser_challenge_preview(content_preview)
+            or is_likely_access_gated_content_preview(content_preview)
+        ):
+            detail["failureReason"] = "webView/paid content"
+            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
+            return ValidationOutcome(False, reason="webView/paid content", response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), sample
+        detail["failureReason"] = "content failed"
+        attach_network_error(detail, "content")
+        detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
+        return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), sample
+    detail["stages"]["content"] = not file_source
+    return None, sample
 
 
 def _validate_single_source(
@@ -21126,30 +22391,20 @@ def _validate_single_source(
     detail["pipelineStage"] = "full-validation"
     # R143: rules are evaluated on the App's decoded view of the record (A2); output keeps the original record.
     src, decode_error = app_profiles.app_decode_view(original)
-    if not src.get("enabled", True):
-        detail["failureReason"] = "disabled"
-        return ValidationOutcome(False, reason="disabled"), None, detail
     if decode_error:
         detail["failureReason"] = app_profiles.APP_IMPORT_REJECTED_REASON
         detail["error"] = decode_error
         return ValidationOutcome(False, reason=app_profiles.APP_IMPORT_REJECTED_REASON), None, detail
-    if not app_profiles.current_app_profile().interaction_runtime_verdict_only and source_requires_interactive_verification(src):
-        detail["failureReason"] = "interactive verification required"
-        detail["error"] = "source requires getVerificationCode/startBrowserAwait/openUrl user input"
-        detail["staticInteractionKinds"] = app_profiles.static_interaction_kinds(original)
-        return (
-            ValidationOutcome(False, reason="interactive verification required"),
-            None,
-            detail,
-        )
     base_url = effective_base_url(str(src.get("bookSourceUrl") or ""))
     if not has_valid_base_url(base_url) and not source_has_absolute_entry_point(src):
         detail["failureReason"] = "invalid base url"
         return ValidationOutcome(False, reason="invalid base url"), None, detail
-    has_search = bool(str(src.get("searchUrl") or "").strip()) and isinstance(src.get("ruleSearch"), dict) and bool(str((src.get("ruleSearch") or {}).get("bookList") or "").strip())
-    has_explore = bool(str(src.get("exploreUrl") or "").strip()) and has_effective_explore_book_list(src)
+    # R334: only the entry URLs count. A source with neither cannot be searched or browsed, yet the App has nothing to fail and calls it a pass.
+    has_search = bool(str(src.get("searchUrl") or "").strip())
+    has_explore = bool(str(src.get("exploreUrl") or "").strip())
     if not has_search and not has_explore:
         detail["failureReason"] = "missing search/explore rule"
+        detail["appOnlyReasons"] = [app_profiles.APP_ONLY_NO_ENTRY]
         return ValidationOutcome(False, reason="missing search/explore rule"), None, detail
 
     runtime = make_runtime(src)
@@ -21172,6 +22427,7 @@ def _validate_single_source(
                 note_debug_error("seed cookies", _swallowed)
                 pass
         runtime.validation_book_author = str(quick_seed.get("searchBookAuthor") or "")
+        runtime.search_keyword = str(quick_seed.get("searchKeyword") or "")
         book_state = quick_seed.get("bookState")
         if isinstance(book_state, dict):
             for state_key, state_value in book_state.items():
@@ -21192,8 +22448,6 @@ def _validate_single_source(
                 if isinstance(quick_scan, dict):
                     detail["quickScan"] = dict(quick_scan)
             detail["stages"]["search"] = True
-            seeded_explore = quick_seed.get("exploreCandidate")
-            explore_candidate = seeded_explore if isinstance(seeded_explore, dict) else None
             if _dbg.active():
                 _dbg.set_stage("search")
                 _dbg.emit("info", code="seeded", count=len(book_urls),
@@ -21207,110 +22461,64 @@ def _validate_single_source(
             stage_sink = begin_script_error_stage(runtime)
             book_urls, search_base = _fetch_first_book_candidates(session, src, runtime)
             finish_script_error_stage(runtime, stage_sink, detail, "search")
-            explore_candidate = runtime.explore_candidate if isinstance(runtime.explore_candidate, dict) else None
             if _dbg.active():
                 _dbg.emit("end", ok=bool(book_urls), count=len(book_urls))
-        if book_urls and (runtime.variables or {}).get("__exploreFailed") == "1":
-            _mark_explore_failed(detail)
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"]), None, detail
         if not book_urls:
             if (runtime.variables or {}).get("__searchChallenge") == "1":
                 detail["failureReason"] = "webView/paid content"
                 detail["error"] = "search page requires browser challenge"
                 detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
                 return ValidationOutcome(False, reason="webView/paid content", response_time_ms=detail["responseTimeMs"]), None, detail
-            detail["failureReason"] = "no search/explore result"
-            if not attach_rate_limited_error(detail, runtime, "search"):
-                attach_network_error(detail, "search")
-            if (runtime.variables or {}).get("__exploreOnlyRescue") == "1":
-                detail["error"] = "search returned no usable result (App marks 搜索失效); a working discovery entry does not rescue it"
+            _mark_search_failed(detail, runtime)
             detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
             return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"]), None, detail
         detail["stages"]["search"] = True
-        first_book_url = book_urls[0]
-        detail["sampleBookUrl"] = first_book_url
-        recovered_detail_url = recover_book_detail_url_from_reader_candidate(session, runtime, first_book_url)
-        if recovered_detail_url:
-            detail["originalSampleBookUrl"] = first_book_url
-            first_book_url = recovered_detail_url
-            detail["sampleBookUrl"] = first_book_url
-        ok, name, toc_url, detail_error = _run_detail_stage(session, src, runtime, detail, first_book_url)
-        normalized_toc_url = (toc_url or "").strip()
-        if not ok:
-            detail["failureReason"] = "detail failed"
-            detail["error"] = detail_error or ""
-            attach_network_error(detail, "detail")
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url), None, detail
-        detail["stages"]["detail"] = True
-        detail["detailBookName"] = name
-        detail["detailBookAuthor"] = (runtime.book_author or runtime.validation_book_author or "").strip()
-        detail["detailTocUrl"] = normalized_toc_url
-        runtime.book_name = name
-        if not (runtime.book_author or "").strip():
-            # R157 (tocContent E mowan): Legado BookInfo.kt:76-78 keeps the search author unless the detail author is non-empty.
-            runtime.book_author = (runtime.validation_book_author or "").strip()
-        runtime.book_url = first_book_url
-        if is_download_only_file_source(src):
-            detail["failureReason"] = "download-only source"
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason="download-only source", response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
-        toc_ok, toc_final_url, first_chapter_url, first_chapter_title, toc_pages, toc_first_page, toc_unique_chapters = _run_toc_stage(
-            session, src, runtime, detail, first_book_url, normalized_toc_url
-        )
-        detail["tocFirstPageItemCount"] = toc_first_page
-        detail["tocPagesWalked"] = toc_pages
-        detail["tocUniqueChapterCount"] = toc_unique_chapters
-        if not toc_ok:
-            detail["failureReason"] = "toc failed"
-            attach_network_error(detail, "toc")
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
-        detail["stages"]["toc"] = True
-        detail["firstChapterTitle"] = first_chapter_title
-        content_ok, content_preview, content_pages = _run_content_stage(
-            session, src, runtime, detail, first_chapter_url, first_chapter_title, name or str(src.get("bookSourceName") or "")
-        )
-        detail["contentPages"] = content_pages
-        detail["contentPreviewChars"] = min(len(content_preview), 50_000) if content_preview else 0
-        if content_ok and is_browser_deferred_content_source(src):
-            detail["failureReason"] = "webView/paid content"
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason="webView/paid content", response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
-        if not content_ok and (runtime.variables or {}).get("__contentRuleEmpty") == "1":
-            # R144a (F7): ruleContent.content is empty, so the App would show the chapter URL itself.
-            detail["failureReason"] = "content rule empty"
-            detail["error"] = "ruleContent.content is empty: the App returns the chapter URL as the text"
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason="content rule empty", response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
-        if not content_ok:
-            if (
-                is_webview_or_paid_content_source(src, first_chapter_url)
-                or is_likely_browser_challenge_preview(content_preview)
-                or is_likely_access_gated_content_preview(content_preview)
-            ):
-                detail["failureReason"] = "webView/paid content"
+        note_search_keyword(detail, runtime, src)
+        before = copy.deepcopy(detail)
+        failure, sample = _check_search_candidate(session, src, runtime, detail, book_urls[0], start)
+        if failure is not None and runtime.sample_removed:
+            second: list[Any] = []
+
+            def check(second_runtime: RuleRuntime, book_url: str, second_detail: dict[str, Any]) -> bool:
+                second[:] = _check_search_candidate(session, src, second_runtime, second_detail, book_url, start)
+                return second[0] is None
+
+            second_runtime = _second_sample(
+                session, src, runtime, detail, before, "search" if has_search else "explore",
+                has_search and has_explore, check,
+            )
+            if second_runtime is not None:
+                runtime = second_runtime
+                failure, sample = second
+        if failure is not None:
+            return failure, None, detail
+        first_book_url, name, normalized_toc_url = sample.book_url, sample.name, sample.toc_url
+        note_app_limits(runtime)
+        # R339: the discovery comes last (App doCheckSource). `stages` keeps describing the search book, the discovery is in
+        # `detail["exploreCandidate"]`. What happens there can no longer make a source unreadable.
+        readable = False
+        if has_search and has_explore and not app_only_reasons(runtime) and not _check_discovery(session, src, runtime, detail, book_urls[0]):
+            readable = isinstance(detail.get("discoveryFailure"), dict)
+            if not readable:  # a failing discovery asked for a login, or a source for downloads
                 detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-                return ValidationOutcome(False, reason="webView/paid content", response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
-            detail["failureReason"] = "content failed"
-            attach_network_error(detail, "content")
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
-        detail["stages"]["content"] = True
-        # R151 (E1): the discovery candidate runs the same chain (App validateCandidate for `.discovery`); `stages` keeps
-        # describing the search candidate, the discovery result is in `detail["exploreCandidate"]`.
-        if explore_candidate and _run_explore_candidate_chain(session, src, runtime, explore_candidate, detail):
-            detail["responseTimeMs"] = int((time.perf_counter() - start) * 1000)
-            return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
+                return ValidationOutcome(False, reason=str(detail["failureReason"]), response_time_ms=detail["responseTimeMs"], book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
         elapsed = int((time.perf_counter() - start) * 1000)
-        detail["ok"] = True
-        detail["failureReason"] = ""
+        note_app_limits(runtime)
+        if app_only_reasons(runtime) and not readable:
+            # R334: every stage worked here, but the App may see something else (or its check gives up). Never a pass. The reasons are
+            # those of the search; what only the discovery brought up leaves the source readable (`_check_discovery`).
+            detail["failureReason"] = app_profiles.NEEDS_APP_CHECK_REASON
+            detail["error"] = "；".join(app_profiles.APP_ONLY_REASON_ZH.get(item, item) for item in app_only_reasons(runtime))
+            detail["responseTimeMs"] = elapsed
+            return ValidationOutcome(False, reason=app_profiles.NEEDS_APP_CHECK_REASON, response_time_ms=elapsed, book_url=first_book_url, detail_name=name, detail_toc_url=normalized_toc_url), None, detail
+        if not readable:
+            detail["ok"] = True
+            detail["failureReason"] = ""
         detail["responseTimeMs"] = elapsed
-        merged = dict(original)
-        merged["customTag"] = app_profiles.VALIDATED_PASS_TAG
+        merged = dict(app_profiles.without_validation_marks(original))
+        merged["customTag"] = app_profiles.READABLE_TAG if readable else app_profiles.VALIDATED_PASS_TAG
         merged["respondTime"] = elapsed
-        merged["bookSourceGroup"] = _validated_group_value(original, app_profiles.current_app_version())
+        merged["bookSourceGroup"] = current_validation_group_tag()
         # Internal aggregation metadata; stripped before any output is written.
         merged["__readoriValidation"] = {
             "bookTitle": name,
@@ -21319,13 +22527,17 @@ def _validate_single_source(
             "sourceSiteKey": canonical_source_site_key(original),
             "ruleFingerprint": source_rule_fingerprint(original),
             # R147 (F13): measured quality for the same-book aggregation (see candidate_quality_key).
-            "stagesPassed": sum(1 for stage_name in _QUALITY_STAGES if detail["stages"].get(stage_name)),
+            # A copy whose discovery works too is the better one.
+            "stagesPassed": sum(1 for stage_name in _QUALITY_STAGES if detail["stages"].get(stage_name)) - (1 if readable else 0),
             "contentChars": detail["contentPreviewChars"],
-            "tocChapters": toc_unique_chapters,
+            "tocChapters": sample.toc_unique_chapters,
         }
-        if content_preview and not merged.get("bookSourceComment"):
-            merged["bookSourceComment"] = f"tocPages={toc_pages};tocFirstPageItems={toc_first_page};tocUniqueChapters={toc_unique_chapters};contentPages={content_pages}"
-        return ValidationOutcome(True, search_mode="search_or_explore", source_name=str(src.get("bookSourceName") or ""), book_url=first_book_url, detail_name=name, detail_toc_url=toc_final_url or normalized_toc_url, response_time_ms=elapsed), merged, detail
+        if sample.has_text and not merged.get("bookSourceComment"):
+            merged["bookSourceComment"] = (
+                f"tocPages={sample.toc_pages};tocFirstPageItems={sample.toc_first_page};"
+                f"tocUniqueChapters={sample.toc_unique_chapters};contentPages={sample.content_pages}"
+            )
+        return ValidationOutcome(True, search_mode="search_or_explore", source_name=str(src.get("bookSourceName") or ""), book_url=first_book_url, detail_name=name, detail_toc_url=sample.toc_final_url or normalized_toc_url, response_time_ms=elapsed), merged, detail
     except SourceValidationDeadlineExceeded:
         raise
     except RuleScriptError as exc:
@@ -21376,8 +22588,6 @@ def validate_group(
             normalized = normalize_book_source_url(str(record.get("bookSourceUrl") or ""))
             merged = dict(record)
             merged["bookSourceUrl"] = normalized
-            merged["customTag"] = app_profiles.VALIDATED_PASS_TAG
-            merged["bookSourceGroup"] = _validated_group_value(record, app_profiles.current_app_version())
             detail["bookSourceUrl"] = normalized
             return normalized, merged, detail
     if last_detail is not None:
@@ -21401,6 +22611,7 @@ def source_timeout_detail(url: str, candidates: list[dict[str, Any]], source_tim
     detail = _empty_detail({"bookSourceName": fallback_name, "bookSourceUrl": _group_source_url(url, candidates)})
     detail["failureReason"] = "source validation timeout"
     detail["error"] = f"complete search/detail/toc/content chain exceeded {source_timeout}s"
+    note_slow_search(detail, candidates)
     detail["responseTimeMs"] = source_timeout * 1000
     return detail
 
@@ -21468,6 +22679,51 @@ def stage_worker_budget(max_workers: int, total: int, wait_seconds: float | None
     return granted
 
 
+def source_domain(source: dict[str, Any]) -> str:
+    """The host a source belongs to (site address first, then its entries), "unknown" without one."""
+    for key in ("bookSourceUrl", "searchUrl", "exploreUrl"):
+        for match in re.finditer(r"https?://[^\s'\"<>`{},]+", str(source.get(key) or ""), re.I):
+            try:
+                host = (urlparse(match.group(0)).hostname or "").lower()
+            except ValueError:
+                host = ""
+            if host:
+                return host
+    return "unknown"
+
+
+class _HostQueue:
+    """The groups of one stage in order, with at most `per_host` of the same site at a time (App maxPerHostConcurrency)."""
+
+    def __init__(self, urls: list[str], groups: dict[str, list[dict[str, Any]]], per_host: int) -> None:
+        self._gate = threading.Condition()
+        self._pending = list(urls)
+        self._per_host = max(1, per_host)
+        self._running: dict[str, int] = {}
+        self._host: dict[str, str] = {}
+        for url in urls:
+            host = source_domain((groups.get(url) or [{"bookSourceUrl": url}])[0])
+            self._host[url] = url if host == "unknown" else host
+
+    def take(self, stop_event: threading.Event) -> str | None:
+        """The next group whose site is free; waits when all remaining sites are busy, None when nothing is left."""
+        with self._gate:
+            while self._pending and not stop_event.is_set():
+                for index, url in enumerate(self._pending):
+                    host = self._host[url]
+                    if self._running.get(host, 0) < self._per_host:
+                        del self._pending[index]
+                        self._running[host] = self._running.get(host, 0) + 1
+                        return url
+                self._gate.wait(1.0)
+        return None
+
+    def done(self, url: str) -> None:
+        with self._gate:
+            self._running[self._host[url]] -= 1
+            self._gate.notify_all()
+
+
 def run_round_with_idle_timeout(
     round_url_list: list[str],
     groups: dict[str, list[dict[str, Any]]],
@@ -21477,7 +22733,6 @@ def run_round_with_idle_timeout(
     source_timeout: int = 60,
 ) -> tuple[set[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]], int]:
     total_r = len(round_url_list)
-    work_q: queue.Queue[str] = queue.Queue()
     result_q: queue.Queue[tuple[str, dict[str, Any] | None, dict[str, Any]]] = queue.Queue()
     stop_event = threading.Event()
     remaining: set[str] = set(round_url_list)
@@ -21488,15 +22743,10 @@ def run_round_with_idle_timeout(
     busy: set[int] = set()
     threads: list[threading.Thread] = []
 
-    for url in round_url_list:
-        work_q.put(url)
+    work_q = _HostQueue(round_url_list, groups, app_profiles.APP_PER_HOST_CONCURRENCY)
 
     def worker() -> None:
-        while not stop_event.is_set():
-            try:
-                url = work_q.get_nowait()
-            except queue.Empty:
-                return
+        while (url := work_q.take(stop_event)) is not None:
             busy.add(threading.get_ident())
             try:
                 begin_source_validation_deadline(source_timeout)
@@ -21517,15 +22767,12 @@ def run_round_with_idle_timeout(
             finally:
                 clear_source_validation_deadline()
                 busy.discard(threading.get_ident())
-                try:
-                    work_q.task_done()
-                except Exception:
-                    pass
+                work_q.done(url)
 
     worker_count = stage_worker_budget(max_workers, total_r)
     for _ in range(worker_count):
-        # Threads do not inherit contextvars: bind the App profile once per thread (R143).
-        thread = threading.Thread(target=app_profiles.bind_current_profile(worker), daemon=True)
+        # Threads do not inherit contextvars: bind the context once per thread (R143).
+        thread = threading.Thread(target=app_profiles.bind_context(worker), daemon=True)
         threads.append(thread)
         thread.start()
 
@@ -21572,6 +22819,7 @@ def pipeline_timeout_detail(
     detail["pipelineStage"] = stage
     detail["failureReason"] = f"{stage} timeout"
     detail["error"] = f"{stage} exceeded {timeout_seconds}s; source marked failed and the batch continued"
+    note_slow_search(detail, candidates)
     detail["responseTimeMs"] = max(0, int(timeout_seconds)) * 1000
     return detail
 
@@ -21584,6 +22832,7 @@ def run_parallel_stage(
     idle_timeout: int,
     source_timeout: int,
     handler: Callable[[str], tuple[str, dict[str, Any] | None, dict[str, Any]]],
+    per_host: int = app_profiles.APP_PER_HOST_CONCURRENCY,
 ) -> tuple[set[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]], int]:
     """Run one bounded pipeline stage with a dedicated worker pool.
 
@@ -21594,7 +22843,6 @@ def run_parallel_stage(
     total = len(url_list)
     if total == 0:
         return set(), {}, {}, 0
-    work_q: queue.Queue[str] = queue.Queue()
     result_q: queue.Queue[tuple[str, dict[str, Any] | None, dict[str, Any]]] = queue.Queue()
     stop_event = threading.Event()
     remaining: set[str] = set(url_list)
@@ -21604,26 +22852,24 @@ def run_parallel_stage(
     timed_out = 0
     busy: set[int] = set()
     threads: list[threading.Thread] = []
-    for url in url_list:
-        work_q.put(url)
+    work_q = _HostQueue(url_list, groups, per_host)
 
     def worker() -> None:
-        while not stop_event.is_set():
-            try:
-                url = work_q.get_nowait()
-            except queue.Empty:
-                return
+        while (url := work_q.take(stop_event)) is not None:
             busy.add(threading.get_ident())
+            limit = source_timeout if stage == "quick-scan" else app_profiles.group_timeout_seconds(source_timeout, groups.get(url))
             try:
-                begin_source_validation_deadline(source_timeout)
+                begin_source_validation_deadline(limit)
                 _, record, detail = handler(url)
+                if record is None:
+                    mark_cut_by_deadline(detail, stage)
                 # The queue key is the scheduled group URL, not a normalized
                 # URL returned by a candidate. This prevents a harmless
                 # trailing-slash normalization from being treated as a lost
                 # result and waiting until the idle timeout.
                 result_q.put((url, record, detail))
             except SourceValidationDeadlineExceeded:
-                result_q.put((url, None, pipeline_timeout_detail(url, groups.get(url, []), stage, source_timeout)))
+                result_q.put((url, None, pipeline_timeout_detail(url, groups.get(url, []), stage, limit)))
             except Exception as exc:
                 detail = _empty_detail({
                     "bookSourceName": str(groups.get(url, [{}])[0].get("bookSourceName") or "") if groups.get(url) else "",
@@ -21636,16 +22882,13 @@ def run_parallel_stage(
             finally:
                 clear_source_validation_deadline()
                 busy.discard(threading.get_ident())
-                try:
-                    work_q.task_done()
-                except Exception:
-                    pass
+                work_q.done(url)
 
     worker_count = stage_worker_budget(max_workers, total)
     for _ in range(worker_count):
-        # Threads do not inherit contextvars: bind the App profile once per thread (R143).
+        # Threads do not inherit contextvars: bind the context once per thread (R143).
         thread = threading.Thread(
-            target=app_profiles.bind_current_profile(worker),
+            target=app_profiles.bind_context(worker),
             daemon=True,
             name=f"source-validator-{stage}",
         )
@@ -21684,9 +22927,8 @@ def run_parallel_stage(
 
 @dataclass
 class _StagedOutcome:
-    """Everything the staged stages produced for one App profile, before report assembly."""
+    """Everything the staged stages produced, before report assembly."""
 
-    version: str
     urls: list[str]
     groups: dict[str, list[dict[str, Any]]]
     max_workers: int
@@ -21702,6 +22944,7 @@ class _StagedOutcome:
     final_urls: set[str]
     stability_timed_out: int = 0
     stability_completed_rounds: int = 1
+    full_candidates: int | None = None  # None: only the sources that passed the quick scan
 
 
 def _run_staged_stages(
@@ -21714,8 +22957,11 @@ def _run_staged_stages(
     min_pass_rounds: int,
     idle_timeout: int,
 ) -> _StagedOutcome:
-    """Execute dedupe → quick scan → full chain → stability re-test under the current App profile."""
+    """Execute dedupe → quick scan → full chain → stability re-test."""
     print(f"Pipeline dedupe: {len(urls)} unique source groups (canonical site + rule fingerprint).", flush=True)
+    if source_timeout < 0:
+        source_timeout = app_profiles.app_source_timeout_seconds(len(urls))
+    started = time.monotonic()
     quick_passed, quick_seeds, quick_details, quick_timed_out = run_parallel_stage(
         "quick-scan",
         sorted(urls),
@@ -21732,18 +22978,74 @@ def _run_staged_stages(
     )
 
     all_details: dict[str, dict[str, Any]] = dict(quick_details)
+    full_urls = sorted(quick_passed)
+    # R334: the App has no quick scan. A certain failure of the first entry is the App's result too; whatever the short limit cut
+    # off gets the full check, after the sources that answered.
+    settled = {url for url in urls if url not in quick_passed and quick_scan_is_final(quick_details.get(url))}
+    full_urls += sorted(url for url in urls if url not in quick_passed and url not in settled)
+    if settled:
+        print(f"Pipeline quick-scan: {len(settled)} settled (search failed for certain).", flush=True)
+    if len(full_urls) > len(quick_passed):
+        print(f"Pipeline quick-scan: {len(full_urls) - len(quick_passed)} without a result yet; they get the full check too.", flush=True)
+    full_timeout = max(0, source_timeout)
+    if len(urls) == 1 and quick_passed and full_timeout:
+        full_timeout = max(1, full_timeout - int(time.monotonic() - started))  # no recheck follows: the search counts, as in the App
     full_passed, full_records, full_details, full_timed_out = run_parallel_stage(
         "full-validation",
-        sorted(quick_passed),
+        full_urls,
         groups,
         max_workers,
         idle_timeout,
-        max(0, source_timeout),
+        full_timeout,
         lambda url: validate_group(url, groups[url], quick_seed=quick_seeds.get(url)),
     )
     all_details.update(full_details)
+    recheck_urls = [
+        url for url in full_urls
+        if url not in full_passed and ran_out_of_time(full_details.get(url))
+    ] if 0 < source_timeout and len(urls) >= app_profiles.APP_RECHECK_MINIMUM_SOURCES else []
+    # R339: a source that can be read but ran out of time in its discovery gets another try of the discovery alone; it cannot lose by it.
+    discovery_urls = {
+        url for url in full_passed if discovery_ran_out_of_time(full_details.get(url))
+    } if 0 < source_timeout and len(urls) >= app_profiles.APP_RECHECK_MINIMUM_SOURCES else set()
+    if recheck_urls or discovery_urls:
+        # R334: like the App (BookSourceValidator.swift, timeoutRecheck*), a timeout in the crowded batch is not a verdict yet: those sources are
+        # checked again with few others running and a longer limit. The App stops after 60 sources / 180 s; the validator checks them all, but
+        # a source the App may not get to is no pass here (`APP_ONLY_LATE_RECHECK`).
+        recheck_timeout = max(source_timeout, app_profiles.APP_RECHECK_TIMEOUT_SECONDS)
+        recheck_workers = app_profiles.APP_RECHECK_CONCURRENCY
+        print(f"Pipeline timeout-recheck: {len(recheck_urls) + len(discovery_urls)} sources; timeout={recheck_timeout}s.", flush=True)
+        recheck_started = time.monotonic()
+        order = itertools.count()
+
+        def check_again(url: str) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+            late = (next(order) >= app_profiles.APP_RECHECK_MAX_SOURCES
+                    or time.monotonic() - recheck_started >= app_profiles.APP_RECHECK_BUDGET_SECONDS)
+            if url in discovery_urls:
+                record, detail = dict(full_records[url]), full_details[url]
+                quality = dict(record.pop("__readoriValidation"))
+                better = None if late else recheck_discovery(record, detail)
+                if better is not None:
+                    record["customTag"], detail = app_profiles.VALIDATED_PASS_TAG, better
+                    quality["stagesPassed"] += 1
+                return url, {**record, "__readoriValidation": quality}, detail
+            key, record, detail = validate_group(url, groups[url])
+            if late and record is not None:
+                detail.update(ok=False, failureReason=app_profiles.NEEDS_APP_CHECK_REASON, appOnlyReasons=[app_profiles.APP_ONLY_LATE_RECHECK],
+                              error=app_profiles.APP_ONLY_REASON_ZH[app_profiles.APP_ONLY_LATE_RECHECK])
+                record = None
+            return key, record, detail
+
+        again_passed, again_records, again_details, _again_timed_out = run_parallel_stage(
+            "timeout-recheck", recheck_urls + sorted(discovery_urls), groups, recheck_workers, idle_timeout, recheck_timeout, check_again,
+            app_profiles.RECHECK_PER_HOST_CONCURRENCY,
+        )
+        full_passed |= again_passed
+        full_records.update(again_records)
+        # A retry of the discovery that was cut off changes nothing.
+        all_details.update({url: detail for url, detail in again_details.items() if url in again_passed or url not in discovery_urls})
     print(
-        f"Pipeline full-validation: {len(full_passed)}/{len(quick_passed)} passed; "
+        f"Pipeline full-validation: {len(full_passed)}/{len(full_urls)} passed; "
         f"timeout={max(0, source_timeout)}s, timedOut={full_timed_out}.",
         flush=True,
     )
@@ -21792,7 +23094,6 @@ def _run_staged_stages(
     else:
         final_urls = candidate_urls
     return _StagedOutcome(
-        version=app_profiles.current_app_version(),
         urls=list(urls),
         groups=groups,
         max_workers=max_workers,
@@ -21801,6 +23102,7 @@ def _run_staged_stages(
         rounds=rounds,
         min_pass_rounds=min_pass_rounds,
         quick_passed=set(quick_passed),
+        full_candidates=len(full_urls),
         full_passed=set(full_passed),
         all_details=all_details,
         best_records=best_records,
@@ -21811,37 +23113,35 @@ def _run_staged_stages(
     )
 
 
-def _finalize_staged(
-    outcome: _StagedOutcome,
-    total_records: int,
-    proven_on_111: set[str] | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Aggregate by book, assemble the report document and compute each source's App verdict.
+def _final_verdict(detail: dict[str, Any], record: dict[str, Any] | None) -> str:
+    """`record` is what the source is delivered as (None: it is not); the last round may be one that is tolerated."""
+    if record is None:
+        return app_profiles.app_verdict(detail, False)
+    return "readable" if record.get("customTag") == app_profiles.READABLE_TAG else "pass"
 
-    ``proven_on_111`` is only given for the 1.1.2 half of ``both`` mode: groups that already passed on 1.1.1 do
-    not get the `需1.1.2` group token. The outcome itself is never mutated apart from detail verdict fields.
-    """
+
+def _finalize_staged(outcome: _StagedOutcome, total_records: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Aggregate by book, assemble the report document and compute each source's App verdict (the outcome is only changed there)."""
     urls = outcome.urls
     groups = outcome.groups
     final_urls = outcome.final_urls
-    version = outcome.version
-    verdict_counts: dict[str, int] = {"pass": 0, "invalid": 0, "needsInteraction": 0, "timeout": 0}
+    verdict_counts: dict[str, int] = {"pass": 0, "readable": 0, "invalid": 0, "needsInteraction": 0, "timeout": 0, "needsAppCheck": 0}
     for url, detail in outcome.all_details.items():
-        verdict = "pass" if url in final_urls else app_profiles.app_verdict(detail, False, version)
+        verdict = _final_verdict(detail, outcome.best_records.get(url) if url in final_urls else None)
         detail["appVerdict"] = verdict
         verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
 
     final_entries: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = []
     for url in urls:
         if url in final_urls and url in outcome.best_records:
-            record = dict(outcome.best_records[url])
-            if proven_on_111 is not None:
-                record["bookSourceGroup"] = _validated_group_value(record, version, url in proven_on_111)
-            final_entries.append((url, record, outcome.all_details.get(url)))
-    passed, book_aggregation = aggregate_validated_sources(final_entries)
-    for record in passed:
-        record.pop("__readoriValidation", None)
-    passed.sort(key=lambda item: (normalize_book_source_url(str(item.get("bookSourceUrl") or "")), str(item.get("bookSourceName") or "")))
+            final_entries.append((url, dict(outcome.best_records[url]), outcome.all_details.get(url)))
+    kept, book_aggregation = aggregate_validated_sources(final_entries)
+    passed = [record for record in kept if record.get("customTag") != app_profiles.READABLE_TAG]
+    readable = [record for record in kept if record.get("customTag") == app_profiles.READABLE_TAG]
+    for records in (passed, readable):
+        for record in records:
+            record.pop("__readoriValidation", None)
+        records.sort(key=lambda item: (normalize_book_source_url(str(item.get("bookSourceUrl") or "")), str(item.get("bookSourceName") or "")))
     report_results = list(outcome.all_details.values())
     report_results.sort(key=lambda item: (normalize_book_source_url(str(item.get("bookSourceUrl") or "")), str(item.get("bookSourceName") or "")))
     canonical_sites = {canonical_source_site_key(candidates[0]) for candidates in groups.values() if candidates and canonical_source_site_key(candidates[0])}
@@ -21852,7 +23152,7 @@ def _finalize_staged(
     pipeline = {
         "dedupe": {"records": total_records, "uniqueSourceUrls": len(urls), "uniqueSourceGroups": len(urls), "canonicalSites": len(canonical_sites), "ruleFingerprints": len(rule_fingerprints)},
         "quickScan": {"candidates": len(urls), "passed": len(outcome.quick_passed), "timeoutSeconds": max(0, quick_timeout), "workers": max_workers},
-        "fullValidation": {"candidates": len(outcome.quick_passed), "passed": len(outcome.full_passed), "timeoutSeconds": max(0, source_timeout), "workers": max_workers},
+        "fullValidation": {"candidates": len(outcome.quick_passed) if outcome.full_candidates is None else outcome.full_candidates, "passed": len(outcome.full_passed), "timeoutSeconds": max(0, source_timeout), "workers": max_workers},
         "stabilityRetest": {"roundsRequested": outcome.rounds, "roundsCompleted": outcome.stability_completed_rounds, "initialCandidates": len(outcome.full_passed), "finalPassed": len(final_urls), "timedOut": outcome.stability_timed_out, "workers": max_workers},
         "bookAggregation": book_aggregation,
     }
@@ -21862,8 +23162,13 @@ def _finalize_staged(
         "canonicalSites": len(canonical_sites),
         "totalRecordsLoaded": total_records,
         "passed": len(passed),
-        "sourceGroupsPassed": len(final_urls),
-        "failed": len(urls) - len(final_urls),
+        "sourceGroupsPassed": verdict_counts["pass"],
+        "readable": verdict_counts["readable"],  # R339: can be read, only the discovery is broken; neither a pass nor a failure
+        "failed": len(urls) - len(final_urls),  # everything else, open cases included; the four counts below split it
+        "failedForSure": verdict_counts["invalid"],
+        "timedOut": verdict_counts["timeout"],
+        "needsInteraction": verdict_counts["needsInteraction"],
+        "needsAppCheck": verdict_counts["needsAppCheck"],
         "deduplicatedAfterValidation": book_aggregation["removed"],
         "workers": max_workers,
         # R147 (L2): workers a stage gave up on after the idle timeout (not killed); `...StillRunning` is how many
@@ -21876,11 +23181,24 @@ def _finalize_staged(
         "minPassRounds": outcome.min_pass_rounds,
         "pipeline": pipeline,
         "checks": ["connectivity", "search_or_explore", "book_detail_name_or_tocUrl", "toc_first_chapter", "chapter_content_non_empty"],
-        "appVersion": version,
-        "appProfile": asdict(app_profiles.APP_PROFILES[version]),
+        "appVersion": app_profiles.APP_VERSION,
         "appVerdicts": verdict_counts,
     }
-    return {"summary": summary, "results": report_results, "passedSources": passed}, passed
+    print_verdict_summary(verdict_counts, report_results)
+    return {"summary": summary, "results": report_results, "passedSources": passed, "readableSources": readable}, passed
+
+
+def print_verdict_summary(counts: dict[str, int], results: list[dict[str, Any]]) -> None:
+    """The command line's last lines: every verdict on its own, then why some sources must be checked in the App."""
+    print(f"结果：通过 {counts['pass']}，可以阅读但发现失效 {counts['readable']}，失效 {counts['invalid']}，超时 {counts['timeout']}，"
+          f"需要登录或验证 {counts['needsInteraction']}，需在 App 确认 {counts['needsAppCheck']}", flush=True)
+    reasons: dict[str, int] = {}
+    for detail in results:
+        if detail.get("appVerdict") == "needsAppCheck":
+            for reason in detail.get("appOnlyReasons") or []:
+                reasons[reason] = reasons.get(reason, 0) + 1
+    for reason, count in sorted(reasons.items(), key=lambda item: -item[1]):
+        print(f"  需在 App 确认 {count} 个：{app_profiles.APP_ONLY_REASON_ZH.get(reason, reason)}", flush=True)
 
 
 def run_staged_pipeline(
@@ -21894,7 +23212,7 @@ def run_staged_pipeline(
     min_pass_rounds: int,
     idle_timeout: int,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Execute dedupe → quick scan → full chain → stability re-test under the current App profile."""
+    """Execute dedupe → quick scan → full chain → stability re-test."""
     reset_abandoned_worker_count()
     outcome = _run_staged_stages(
         urls, groups, max_workers, quick_timeout, source_timeout, rounds, min_pass_rounds, idle_timeout
@@ -21902,187 +23220,46 @@ def run_staged_pipeline(
     return _finalize_staged(outcome, total_records)
 
 
-def _combine_with_reused_111(
-    base: _StagedOutcome,
-    rerun: _StagedOutcome | None,
-    rerun_urls: set[str],
-) -> _StagedOutcome:
-    """1.1.2 view of a ``both`` run: re-validated groups come from ``rerun``, every other group reuses 1.1.1."""
-    reused = [url for url in base.urls if url not in rerun_urls]
-    reused_set = set(reused)
-    details: dict[str, dict[str, Any]] = {}
-    for url in base.urls:
-        if url in reused_set:
-            source_detail = base.all_details.get(url)
-            if source_detail is None:
-                continue
-            detail = copy.deepcopy(source_detail)
-            detail["appVersion"] = "1.1.2"
-            detail["reusedFrom"] = "1.1.1"
-            details[url] = detail
-        elif rerun is not None and url in rerun.all_details:
-            details[url] = rerun.all_details[url]
-    best_records = {url: dict(base.best_records[url]) for url in reused if url in base.best_records}
-    pass_counts = {url: base.pass_counts[url] for url in reused if url in base.pass_counts}
-    quick_passed = {url for url in base.quick_passed if url in reused_set}
-    full_passed = {url for url in base.full_passed if url in reused_set}
-    final_urls = {url for url in base.final_urls if url in reused_set}
-    stability_timed_out = 0
-    stability_rounds = base.stability_completed_rounds
-    if rerun is not None:
-        best_records.update(rerun.best_records)
-        pass_counts.update(rerun.pass_counts)
-        quick_passed |= rerun.quick_passed
-        full_passed |= rerun.full_passed
-        final_urls |= rerun.final_urls
-        stability_timed_out = rerun.stability_timed_out
-        stability_rounds = max(stability_rounds, rerun.stability_completed_rounds)
-    return _StagedOutcome(
-        version="1.1.2",
-        urls=list(base.urls),
-        groups=base.groups,
-        max_workers=base.max_workers,
-        quick_timeout=base.quick_timeout,
-        source_timeout=base.source_timeout,
-        rounds=base.rounds,
-        min_pass_rounds=base.min_pass_rounds,
-        quick_passed=quick_passed,
-        full_passed=full_passed,
-        all_details=details,
-        best_records=best_records,
-        pass_counts=pass_counts,
-        final_urls=final_urls,
-        stability_timed_out=stability_timed_out,
-        stability_completed_rounds=stability_rounds,
-    )
-
-
-def run_staged_pipeline_both(
-    urls: list[str],
-    groups: dict[str, list[dict[str, Any]]],
-    total_records: int,
-    max_workers: int,
-    quick_timeout: int,
-    source_timeout: int,
-    rounds: int,
-    min_pass_rounds: int,
-    idle_timeout: int,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Validate under App 1.1.1, re-validate only the profile-sensitive groups under 1.1.2, and compare.
-
-    Returns ``(report_doc, passed_on_111, passed_on_112)``. ``report_doc`` keeps the 1.1.1 structure and only adds
-    fields (``summary.profiles`` / ``summary.compatibility`` / ``results[].compatibility`` /
-    ``passedSourcesByAppVersion``).
-    """
-    stage_args = (max_workers, quick_timeout, source_timeout, rounds, min_pass_rounds, idle_timeout)
-    reset_abandoned_worker_count()
-    with app_profiles.app_profile_scope("1.1.1"):
-        print(f"=== App 1.1.1: validating {len(urls)} source groups ===", flush=True)
-        outcome_111 = _run_staged_stages(urls, groups, *stage_args)
-    sensitive_urls = [
-        url for url in urls if any(app_profiles.app_profile_sensitivity(candidate) for candidate in groups.get(url, []))
-    ]
-    sensitive_set = set(sensitive_urls)
-    outcome_112_rerun: _StagedOutcome | None = None
-    with app_profiles.app_profile_scope("1.1.2"):
-        print(
-            f"=== App 1.1.2: re-validating {len(sensitive_urls)}/{len(urls)} profile-sensitive groups ===",
-            flush=True,
-        )
-        if sensitive_urls:
-            outcome_112_rerun = _run_staged_stages(
-                sensitive_urls, {url: groups[url] for url in sensitive_urls}, *stage_args
-            )
-    outcome_112 = _combine_with_reused_111(outcome_111, outcome_112_rerun, sensitive_set)
-
-    report_doc, passed_111 = _finalize_staged(outcome_111, total_records)
-    report_112, passed_112 = _finalize_staged(outcome_112, total_records, proven_on_111=outcome_111.final_urls)
-
-    labels: dict[str, int] = {}
-    for url, detail in outcome_111.all_details.items():
-        detail_112 = outcome_112.all_details.get(url) or {}
-        verdict_111 = str(detail.get("appVerdict") or "invalid")
-        verdict_112 = str(detail_112.get("appVerdict") or "invalid")
-        label = app_profiles.compatibility_label(verdict_111, verdict_112)
-        labels[label] = labels.get(label, 0) + 1
-        detail["compatibility"] = {
-            "1.1.1": verdict_111,
-            "1.1.2": verdict_112,
-            "label": label,
-            "app112": {
-                "failureReason": str(detail_112.get("failureReason") or ""),
-                "error": str(detail_112.get("error") or ""),
-                "appVerdict": verdict_112,
-                "suppressedInteractions": list(detail_112.get("suppressedInteractions") or []),
-                "reusedFrom": str(detail_112.get("reusedFrom") or ""),
-            },
-        }
-
-    def profile_summary(summary: dict[str, Any], **extra: Any) -> dict[str, Any]:
-        keys = ("passed", "sourceGroupsPassed", "failed", "appVerdicts", "appProfile")
-        out = {key: summary[key] for key in keys if key in summary}
-        out.update(extra)
-        return out
-
-    summary = report_doc["summary"]
-    summary["appVersion"] = "both"
-    summary["profiles"] = {
-        "1.1.1": profile_summary(summary, rerunGroups=len(urls)),
-        "1.1.2": profile_summary(
-            report_112["summary"],
-            rerunGroups=len(sensitive_urls),
-            reusedFrom111Groups=len(urls) - len(sensitive_urls),
-        ),
-    }
-    summary["compatibility"] = labels
-    report_doc["passedSourcesByAppVersion"] = {"1.1.2": passed_112}
-    return report_doc, passed_111, passed_112
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="验证书源：搜索/发现 → 详情 → 目录 → 正文（与 iOS BookSourceValidator 四阶段一致）")
+    parser = argparse.ArgumentParser(description="验证书源：搜索 → 详情 → 目录 → 正文，然后是发现（与 iOS BookSourceValidator 一致）")
     parser.add_argument("--json-dir", type=Path, default=JSON_DIR, help="默认书源 JSON 目录（默认 docs/Json）")
     parser.add_argument("--input", type=Path, action="append", default=[], help="额外输入文件或目录；可重复传入，传入后不再自动扫描 --json-dir")
     parser.add_argument("--report-path", type=Path, default=None, help="汇总报告输出路径；默认写到 json-dir/validation_report_YYYY-MM-DD.json")
     parser.add_argument("--validated-output", type=Path, default=None, help="通过书源输出路径；默认写到 json-dir/bookinfo_validated_sources.json")
     parser.add_argument("--validated-output-full", type=Path, default=None, help="完整通过书源输出路径；默认写到 json-dir/bookinfo_validated_sources_full.json")
+    parser.add_argument("--exclude-readable", action="store_true", help=f"通过书源文件里不放「{app_profiles.READABLE_ZH}」的书源（搜索到正文都正常，只有发现出错）；默认会放")
     parser.add_argument("--report-only", action="store_true", help="只写汇总报告，不写 validated sources 输出")
     parser.add_argument("--no-mirror", action="store_true", help="不再写入仓库 reports/ 镜像报告")
     parser.add_argument("--mirror-dir", type=Path, default=None, help="报告镜像目录；默认仓库根 reports/")
     parser.add_argument("--workers", type=int, default=0, help="并发线程数（0=自动）")
     parser.add_argument("--limit", type=int, default=0, help="仅验证前 N 个唯一书源 URL（0=全部，用于调试）")
     parser.add_argument("--pipeline", choices=("staged", "legacy"), default="staged", help="验证流水线；staged=去重→快速扫描→完整验证→稳定性复测（默认），legacy=旧版完整轮次")
-    parser.add_argument("--quick-timeout", type=int, default=8, help="快速扫描单源硬截止秒数，建议 5-10 秒；0 表示不限制")
-    parser.add_argument("--rounds", type=int, default=3, help="稳定性复测总轮次（含首次完整验证），默认 3 轮")
-    parser.add_argument("--min-pass-rounds", type=int, default=3, help="最终交付至少需连续通过前几轮（默认 3，不超过 --rounds）。每轮只复测上一轮通过的书源；小于 --rounds 时，前 N 轮连续通过即可交付，之后的复测失败不再扣除，中途失败的书源不会再复测")
+    parser.add_argument("--quick-timeout", type=int, default=8, help="快速扫描单源硬截止秒数，建议 5-10 秒；0 表示不限制。搜索确定失败的直接用这次的结论，超时的再做完整验证")
+    parser.add_argument("--rounds", type=int, default=0, help="稳定性复测总轮次（含首次完整验证）。默认 1 轮，与 App 相同")
+    parser.add_argument("--min-pass-rounds", type=int, default=0, help="最终交付至少需连续通过前几轮（默认等于总轮次，不超过 --rounds）。每轮只复测上一轮通过的书源；小于 --rounds 时，前 N 轮连续通过即可交付，之后的复测失败不再扣除，中途失败的书源不会再复测")
     parser.add_argument("--idle-timeout", type=int, default=180, help="单轮无任何书源完成的最长等待秒数；超时后剩余源判失败，避免坏源拖死整批")
-    parser.add_argument("--source-timeout", type=int, default=60, help="单个书源完整搜索/详情/目录/正文链路的硬截止秒数；0 表示不限制")
-    parser.add_argument("--app-version", choices=("1.1.1", "1.1.2", "both"), default=DEFAULT_APP_VERSION, help="模拟的 App 版本：1.1.1=当前公开版（默认）；1.1.2=下一版；both=两版对比（只重跑受版本影响的书源，额外输出 *.app-1.1.2.json）")
+    parser.add_argument("--source-timeout", type=int, default=-1, help="单个书源完整搜索/详情/目录/正文链路的硬截止秒数；0 表示不限制。默认 -1 与 App 相同（20 秒，100 个以上 15 秒；一次两个以上时，超时的再按 45 秒复查）。填别的数字，结论可能与 App 不同")
+    parser.add_argument("--app-version", default=None, help=argparse.SUPPRESS)  # accepted and ignored: old scripts still pass it
     parser.add_argument("--block-private-network", action="store_true", help="拒绝向私网 / 回环 / 链路本地 / 云元数据地址发请求（含重定向每一跳）；默认允许，因为本机运行时书源可能在局域网内")
     args = parser.parse_args(argv)
 
-    if args.app_version == "both":
-        if args.pipeline == "legacy":
-            print("--app-version both requires --pipeline staged.", file=sys.stderr, flush=True)
-            return 2
+    if args.rounds <= 0:
+        args.rounds = 1
+    if args.min_pass_rounds <= 0:
+        args.min_pass_rounds = args.rounds
+    if args.app_version is not None:
+        print(app_profiles.APP_VERSION_OPTION_NOTICE, file=sys.stderr, flush=True)
     previous_allow_private = net_guard.network_allows_private()
     if args.block_private_network:
         net_guard.set_network_policy(False)
     try:
-        if args.app_version == "both":
-            return _run_main(args, "both")
-        with app_profiles.app_profile_scope(args.app_version):
-            return _run_main(args, args.app_version)
+        return _run_main(args)
     finally:
         if args.block_private_network:
             net_guard.set_network_policy(previous_allow_private)
 
 
-def _app_112_output_path(path: Path) -> Path:
-    return path.with_name(f"{path.stem}.app-1.1.2{path.suffix}")
-
-
-def _run_main(args: argparse.Namespace, app_version: str) -> int:
+def _run_main(args: argparse.Namespace) -> int:
     root_resolved = ROOT.resolve()
     json_dir = Path(args.json_dir).expanduser().resolve()
     if args.input:
@@ -22109,33 +23286,31 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
 
     canonical_sites = {canonical_source_site_key(candidates[0]) for candidates in groups.values() if candidates and canonical_source_site_key(candidates[0])}
     print(f"Loaded {len(sources)} records from {len(input_files)} file(s), {len(urls)} unique source URLs ({len(canonical_sites)} canonical sites; deduped by site + rule fingerprint).", flush=True)
-    print(f"App profile: {app_version}", flush=True)
+    print(app_profiles.APP_RULES_TEXT, flush=True)
     if input_files:
         for name in input_files[:12]:
             print(f"  - {name}", flush=True)
         if len(input_files) > 12:
             print(f"  ... +{len(input_files) - 12} more", flush=True)
 
+    if args.pipeline == "legacy" and args.source_timeout < 0:
+        args.source_timeout = app_profiles.app_source_timeout_seconds(len(urls))
     cpu = os.cpu_count() or 4
     max_workers = args.workers if args.workers > 0 else min(20, max(8, cpu * 2))
 
     if args.pipeline == "staged":
-        passed_112: list[dict[str, Any]] | None = None
         pipeline_args = (
             urls,
             groups,
             len(sources),
             max_workers,
             max(0, args.quick_timeout),
-            max(0, args.source_timeout),
+            max(-1, args.source_timeout),
             max(1, args.rounds),
             max(1, args.min_pass_rounds),
             max(0, args.idle_timeout),
         )
-        if app_version == "both":
-            report_doc, passed, passed_112 = run_staged_pipeline_both(*pipeline_args)
-        else:
-            report_doc, passed = run_staged_pipeline(*pipeline_args)
+        report_doc, passed = run_staged_pipeline(*pipeline_args)
         try:
             json_dir_rel = str(json_dir.relative_to(root_resolved))
         except ValueError:
@@ -22158,6 +23333,8 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
             except OSError as exc:
                 print(f"Could not write reports mirror: {exc}", flush=True)
         if not args.report_only:
+            if not args.exclude_readable:
+                passed = passed + (report_doc.get("readableSources") or [])
             payload = json.dumps(passed, ensure_ascii=False, indent=2)
             validated_output.parent.mkdir(parents=True, exist_ok=True)
             validated_output_full.parent.mkdir(parents=True, exist_ok=True)
@@ -22165,12 +23342,6 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
             validated_output_full.write_text(payload, encoding="utf-8")
             print(f"Wrote {len(passed)} validated sources to {validated_output}", flush=True)
             print(f"Wrote {len(passed)} validated sources to {validated_output_full}", flush=True)
-            if passed_112 is not None:
-                payload_112 = json.dumps(passed_112, ensure_ascii=False, indent=2)
-                for target in (validated_output, validated_output_full):
-                    target_112 = _app_112_output_path(target)
-                    target_112.write_text(payload_112, encoding="utf-8")
-                    print(f"Wrote {len(passed_112)} validated sources (App 1.1.2) to {target_112}", flush=True)
         return 0
 
     # ─── 多轮验证：只有连续通过的书源才视为生产可用 ───────────────────────────
@@ -22221,9 +23392,13 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
         final_url_set = candidate_urls
 
     report_results: list[dict[str, Any]] = list(all_round_details.values())
-    passed = [round_best_record[url] for url in urls if url in final_url_set]
-    for record in passed:
+    for url, detail in all_round_details.items():
+        detail["appVerdict"] = _final_verdict(detail, round_best_record.get(url) if url in final_url_set else None)
+    usable = [round_best_record[url] for url in urls if url in final_url_set]
+    for record in usable:
         record.pop("__readoriValidation", None)
+    readable = [record for record in usable if record.get("customTag") == app_profiles.READABLE_TAG]
+    passed = [record for record in usable if record.get("customTag") != app_profiles.READABLE_TAG]
     pass_count = len(passed)
     # ───────────────────────────────────────────────────────────────────────────
 
@@ -22238,11 +23413,12 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "jsonDir": json_dir_rel,
         "inputFiles": input_files,
-        "appVersion": app_version,
+        "appVersion": app_profiles.APP_VERSION,
         "uniqueSourceUrls": len(urls),
         "totalRecordsLoaded": len(sources),
         "passed": pass_count,
-        "failed": len(urls) - pass_count,
+        "readable": len(readable),
+        "failed": len(urls) - pass_count - len(readable),
         "workers": max_workers,
         "abandonedWorkers": abandoned_workers_total(),
         "abandonedWorkersStillRunning": abandoned_workers_alive(),
@@ -22253,6 +23429,7 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
         "summary": summary,
         "results": report_results,
         "passedSources": passed,
+        "readableSources": readable,
     }
     report_text = json.dumps(report_doc, ensure_ascii=False, indent=2)
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -22268,6 +23445,8 @@ def _run_main(args: argparse.Namespace, app_version: str) -> int:
             print(f"Could not write reports mirror: {exc}", flush=True)
 
     if not args.report_only:
+        if not args.exclude_readable:
+            passed = passed + readable
         payload = json.dumps(passed, ensure_ascii=False, indent=2)
         validated_output.parent.mkdir(parents=True, exist_ok=True)
         validated_output_full.parent.mkdir(parents=True, exist_ok=True)

@@ -1,8 +1,8 @@
-"""R156: validator emulation gaps found by the rrs batch (offline; patched fetches and synthetic pages only).
+"""R156: validator emulation gaps found by a large source batch (offline; patched fetches and synthetic pages only).
 
-Validator-only fixes (both App profiles): network G1 / T, typed data: options, explore JSON, tocContent B / H / C / Q / F / N / JS##,
+Validator-only fixes: network G1 / T, typed data: options, explore JSON, tocContent B / H / C / Q / F / N / JS##,
 searchjs X / D / J / P / R / T, dedupe key.
-Profile 1.1.2 only (mirror the Swift package E1): A, D, J (field order), G, E, U+200B, G2, page segment in a POST body.
+Mirrors the App: A, D, J (field order), G, E, U+200B, G2, page segment in a POST body.
 """
 from __future__ import annotations
 
@@ -64,59 +64,29 @@ def _toc_src(**toc: Any) -> dict[str, Any]:
     return {"bookSourceName": "R156 toc", "bookSourceUrl": BASE, "ruleToc": rule}
 
 
-# ------------------------------------------------------------------------------------------------ profile flags
-
-
-NEW_FLAGS = (
-    "txt_shortcut_only_without_toc_rule",
-    "json_miss_runs_following_js",
-    "list_item_legado_field_order",
-    "get_element_returns_list",
-    "empty_chapter_url_rule_uses_base_url",
-    "js_strip_format_chars",
-    "http_error_body_to_rules",
-    "page_segment_in_post_body",
-)
-
-
-@pytest.mark.parametrize("flag", NEW_FLAGS)
-def test_new_profile_flags_are_off_for_1_1_1_and_on_for_1_1_2(flag: str) -> None:
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert getattr(app_profiles.current_app_profile(), flag) is False
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert getattr(app_profiles.current_app_profile(), flag) is True
-
-
 # ------------------------------------------------------------------------------------------- network G1 (guess)
 
 
-def test_g1_a_failing_all_chapters_jump_page_restores_the_first_page_only_on_1_1_2(monkeypatch) -> None:
-    """The jump page 404s. App 1.1.2 restores the first page's chapters; 1.1.1 (the App clears them for the jump and does not
-    restore them on a request failure) fails the TOC."""
+def test_g1_a_failing_all_chapters_jump_page_restores_the_first_page(monkeypatch) -> None:
+    """The jump page 404s. The App restores the first page's chapters."""
     src = {"bookSourceName": "G1", "bookSourceUrl": BASE, "ruleToc": {}}
     html = '<a href="/all.html">全部章节</a>' + _toc_page(3)
-    with app_profiles.app_profile_scope("1.1.2"):
-        site, result = _walk(monkeypatch, {"/toc": html}, src)
-        assert result[0] is True, result
-        assert site.requested("/all.html") >= 1  # the guess was tried ...
-        assert result[1] == f"{BASE}/toc" and result[2] == f"{BASE}/c/1"  # ... and the first page's chapters were kept
-        assert result[6] == 3
-    with app_profiles.app_profile_scope("1.1.1"):
-        site, result = _walk(monkeypatch, {"/toc": html}, src)
-        assert result[0] is False, result
+    site, result = _walk(monkeypatch, {"/toc": html}, src)
+    assert result[0] is True, result
+    assert site.requested("/all.html") >= 1  # the guess was tried ...
+    assert result[1] == f"{BASE}/toc" and result[2] == f"{BASE}/c/1"  # ... and the first page's chapters were kept
+    assert result[6] == 3
 
 
-def test_g1_a_failing_range_option_page_keeps_the_first_page_on_both_profiles(monkeypatch) -> None:
+def test_g1_a_failing_range_option_page_keeps_the_first_page(monkeypatch) -> None:
     """The App keeps the first page's chapters when a range-option page fails (they are not cleared for it)."""
     html = (
         '<select><option value="/r1.html">第1-20章</option><option value="/r2.html">第21-40章</option></select>' + _toc_page(3)
     )
     src = _toc_src()
-    for profile in ("1.1.1", "1.1.2"):
-        with app_profiles.app_profile_scope(profile):
-            site, result = _walk(monkeypatch, {"/toc": html}, src)
-            assert result[0] is True, (profile, result)
-            assert result[2] == f"{BASE}/c/1"
+    site, result = _walk(monkeypatch, {"/toc": html}, src)
+    assert result[0] is True, result
+    assert result[2] == f"{BASE}/c/1"
 
 
 def test_g1_a_working_guessed_all_chapters_page_still_replaces_the_first_page(monkeypatch) -> None:
@@ -142,7 +112,7 @@ def test_h_the_all_chapters_jump_also_runs_with_a_chapter_list_rule_and_keeps_a_
 
 
 def test_h_a_jump_page_without_any_usable_chapter_restores_the_first_page(monkeypatch) -> None:
-    """tadu: the jump page lists nothing the rule can use -> the first page's chapters are restored (:2940 / :3546)."""
+    """sample-z: the jump page lists nothing the rule can use -> the first page's chapters are restored (:2940 / :3546)."""
     html = '<a href="/all.html">全部章节</a>' + _toc_page(2)
     site, result = _walk(monkeypatch, {"/toc": html, "/all.html": "<p>no list</p>"}, _toc_src())
     assert result[0] is True
@@ -235,18 +205,14 @@ def test_page_segment_helper_expands_the_page_variants() -> None:
     assert vsp.apply_legado_page_segments("kw=1&<,&page=2>", 1, True) == "kw=1&"
 
 
-def test_page_segment_in_post_body_is_profile_1_1_2_only() -> None:
+def test_page_segment_in_post_body() -> None:
     src = {"bookSourceName": "pg", "bookSourceUrl": BASE}
     template = '/s,{"method":"POST","body":"kw={{key}}<,&page={{page}}>"}'
     runtime = _runtime(src)
-    with app_profiles.app_profile_scope("1.1.2"):
-        _url, options = vsp._build_url_with_options(template, "ab", 2, runtime)
-        assert options.get("body") == "kw=ab&page=2"
-        _url, first = vsp._build_url_with_options(template, "ab", 1, runtime)
-        assert first.get("body") == "kw=ab"
-    with app_profiles.app_profile_scope("1.1.1"):
-        _url, options = vsp._build_url_with_options(template, "ab", 2, runtime)
-        assert options.get("body") != "kw=ab&page=2"
+    _url, options = vsp._build_url_with_options(template, "ab", 2, runtime)
+    assert options.get("body") == "kw=ab&page=2"
+    _url, first = vsp._build_url_with_options(template, "ab", 1, runtime)
+    assert first.get("body") == "kw=ab"
 
 
 # ------------------------------------------------------------------------------------------- tocContent B / N / ##
@@ -367,16 +333,13 @@ def test_dedupe_fingerprint_separates_disabled_from_enabled_copies() -> None:
     assert vsp.source_rule_fingerprint(enabled) == vsp.source_rule_fingerprint(dict(enabled, enabled=True))
 
 
-# ------------------------------------------------------------------------------- 1.1.2: D (JSON miss runs the JS)
+# ------------------------------------------------------------------------------- D (JSON miss runs the JS)
 
 
-def test_d_json_miss_followed_by_js_runs_the_js_only_on_1_1_2() -> None:
+def test_d_json_miss_followed_by_js_runs_the_js() -> None:
     runtime = _runtime()
     content = '{"a":1}'
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_rule('$.missing@js:"X"', content, runtime) == []
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_rule('$.missing@js:"X"', content, runtime) == ["X"]
+    assert vsp.evaluate_rule('$.missing@js:"X"', content, runtime) == ["X"]
 
 
 def test_d_a_jsoup_miss_in_a_non_url_string_field_skips_the_js_but_a_list_does_not() -> None:
@@ -384,13 +347,12 @@ def test_d_a_jsoup_miss_in_a_non_url_string_field_skips_the_js_but_a_list_does_n
     runtime = _runtime()
     html = "<div><p>a</p></div>"
     rule = '.nothing@text@js:"X"'
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_rule(rule, html, runtime) == ["X"]
-        with vsp._evaluating_non_url_string_field():
-            assert vsp.evaluate_rule(rule, html, runtime) == []
-        # a JSON miss still runs the JS in a non-URL string field (JsonPath answers "")
-        with vsp._evaluating_non_url_string_field():
-            assert vsp.evaluate_rule('$.missing@js:"X"', '{"a":1}', runtime) == ["X"]
+    assert vsp.evaluate_rule(rule, html, runtime) == ["X"]
+    with vsp._evaluating_non_url_string_field():
+        assert vsp.evaluate_rule(rule, html, runtime) == []
+    # a JSON miss still runs the JS in a non-URL string field (JsonPath answers "")
+    with vsp._evaluating_non_url_string_field():
+        assert vsp.evaluate_rule('$.missing@js:"X"', '{"a":1}', runtime) == ["X"]
 
 
 @pytest.mark.parametrize(
@@ -418,22 +380,18 @@ def test_d_segment_classification_mirrors_the_app(segment: str, json_content: bo
     assert vsp._app_segment_yields_empty_for_next_js(segment, json_content, list_mode) is expected
 
 
-# -------------------------------------------------------------------------------- 1.1.2: A / E (TOC shortcuts)
+# -------------------------------------------------------------------------------- A / E (TOC shortcuts)
 
 
-def test_e_an_empty_chapter_url_rule_uses_the_toc_page_url_only_on_1_1_2(monkeypatch) -> None:
+def test_e_an_empty_chapter_url_rule_uses_the_toc_page_url(monkeypatch) -> None:
     src = _toc_src(chapterUrl="")
     pages = {"/toc": '<ul class="toc"><li><a href="/c/1">第1章</a></li><li><a href="/c/2">第2章</a></li></ul>'}
-    with app_profiles.app_profile_scope("1.1.2"):
-        site, result = _walk(monkeypatch, pages, src)
-        assert result[0] is True, result
-        assert result[2] == f"{BASE}/toc"
-    with app_profiles.app_profile_scope("1.1.1"):
-        site, result = _walk(monkeypatch, pages, src)
-        assert result[2] != f"{BASE}/toc" or result[0] is False
+    site, result = _walk(monkeypatch, pages, src)
+    assert result[0] is True, result
+    assert result[2] == f"{BASE}/toc"
 
 
-# ----------------------------------------------------------------------------------- 1.1.2: U+200B in JS
+# ----------------------------------------------------------------------------------- U+200B in JS
 
 
 def test_zero_width_characters_are_stripped_outside_strings_only() -> None:
@@ -447,36 +405,29 @@ def test_zero_width_characters_are_stripped_outside_strings_only() -> None:
 
 
 @needs_quickjs
-def test_a_script_with_a_zero_width_space_runs_only_on_1_1_2() -> None:
+def test_a_script_with_a_zero_width_space_runs() -> None:
     runtime = _runtime()
     script = "var r = 1​ + 2; r"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, "", runtime).strip() == "3"
+    assert vsp.evaluate_js(script, "", runtime).strip() == "3"
 
 
-# ----------------------------------------------------------------------------------------- 1.1.2: G2 HTTP bodies
+# ----------------------------------------------------------------------------------------- G2 HTTP bodies
 
 
-def test_g2_search_404_error_pages_reach_the_rules_only_on_1_1_2() -> None:
-    """An error page (`404 Not Found` title) is refused by the F3 rule on 1.1.1; 1.1.2 hands it to the search / explore rules."""
+def test_g2_search_404_error_pages_reach_the_rules() -> None:
+    """An error page (`404 Not Found` title) is refused by the F3 rule alone; the App hands it to the search / explore rules."""
     body = "<html><title>404 Not Found</title><body>Not Found</body></html>"
     assert vsp.contains_http_error_page_signals(body)
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.app_http_failure(f"{BASE}/s", 404, body, "search", None) is True
-        assert vsp.app_http_failure(f"{BASE}/e", 410, body, "explore", None) is True
-        assert vsp.app_http_failure(f"{BASE}/t", 404, body, "toc", None) is True
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.app_http_failure(f"{BASE}/s", 404, body, "search", None) is False
-        assert vsp.app_http_failure(f"{BASE}/e", 410, body, "explore", None) is False
-        assert vsp.app_http_failure(f"{BASE}/t", 404, body, "toc", None) is True  # toc is not a search / explore request
-        assert vsp.app_http_failure(f"{BASE}/s", 404, "", "search", None) is True  # an empty body stays an error
+    assert vsp.app_http_failure(f"{BASE}/s", 404, body, "search", None) is False
+    assert vsp.app_http_failure(f"{BASE}/e", 410, body, "explore", None) is False
+    assert vsp.app_http_failure(f"{BASE}/t", 404, body, "toc", None) is True  # toc is not a search / explore request
+    assert vsp.app_http_failure(f"{BASE}/s", 404, "", "search", None) is True  # an empty body stays an error
 
 
 @pytest.mark.parametrize("status", [401, 403, 407, 408, 429, 500, 502, 503])
 def test_g2_status_codes_that_stay_errors(status: int) -> None:
     pure = {"ruleToc": {"chapterList": '@js:"[]"', "chapterName": '@js:"a"', "chapterUrl": '@js:"b"'}}
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.app_http_failure(f"{BASE}/t", status, "<html>x</html>", "toc", pure) is True
+    assert vsp.app_http_failure(f"{BASE}/t", status, "<html>x</html>", "toc", pure) is True
 
 
 @pytest.mark.parametrize(
@@ -494,8 +445,7 @@ def test_g2_anti_bot_pages_are_never_passed_to_the_rules(marker: str) -> None:
     assert vsp.app_http_error_passes_to_rules_legado_parity(404, "", "search", False) is False
     # a 404 with an anti-bot page on a toc request stays a failure end to end
     pure_toc = {"ruleToc": {"chapterList": '@js:"[]"', "chapterName": '@js:"a"', "chapterUrl": '@js:"b"'}}
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.app_http_failure(f"{BASE}/t", 404, page, "toc", pure_toc) is True
+    assert vsp.app_http_failure(f"{BASE}/t", 404, page, "toc", pure_toc) is True
 
 
 def test_g2_pure_javascript_rules_accept_any_other_4xx_but_not_when_they_read_the_response() -> None:
@@ -506,17 +456,14 @@ def test_g2_pure_javascript_rules_accept_any_other_4xx_but_not_when_they_read_th
     assert vsp.pure_javascript_rules_for_operation(reading, "toc") is False
     assert vsp.pure_javascript_rules_for_operation(mixed, "toc") is False
     assert vsp.pure_javascript_rules_for_operation(None, "toc") is False
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.app_http_failure(f"{BASE}/t", 418, "<html>x</html>", "toc", pure) is False
-        assert vsp.app_http_failure(f"{BASE}/t", 418, "<html>x</html>", "toc", reading) is True
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.app_http_failure(f"{BASE}/t", 418, "<html>x</html>", "toc", pure) is True
+    assert vsp.app_http_failure(f"{BASE}/t", 418, "<html>x</html>", "toc", pure) is False
+    assert vsp.app_http_failure(f"{BASE}/t", 418, "<html>x</html>", "toc", reading) is True
 
 
-# -------------------------------------------------------------------------------------- 1.1.2: J (field order)
+# -------------------------------------------------------------------------------------- J (field order)
 
 
-def _captured_field_order(profile: str) -> list[str]:
+def _captured_field_order() -> list[str]:
     seen: list[str] = []
     original = vsp.evaluate_rule
 
@@ -529,18 +476,16 @@ def _captured_field_order(profile: str) -> list[str]:
     }
     try:
         vsp.evaluate_rule = fake_evaluate  # type: ignore[assignment]
-        with app_profiles.app_profile_scope(profile):
-            vsp.capture_search_item_rule_variables(rule, "<div></div>", _runtime())
+        vsp.capture_search_item_rule_variables(rule, "<div></div>", _runtime())
     finally:
         vsp.evaluate_rule = original  # type: ignore[assignment]
     return seen
 
 
-def test_j_list_item_side_effect_fields_follow_legado_book_list_order_only_on_1_1_2() -> None:
+def test_j_list_item_side_effect_fields_follow_legado_book_list_order() -> None:
     """BookList.kt:225-269: author, kind, wordCount, lastChapter, intro, coverUrl (name first and bookUrl last are evaluated by
     the caller)."""
-    assert _captured_field_order("1.1.2") == ["A", "K", "W", "L", "I", "C"]
-    assert _captured_field_order("1.1.1") == ["A", "C", "I", "K", "L", "W"]
+    assert _captured_field_order() == ["A", "K", "W", "L", "I", "C"]
 
 
 # ------------------------------------------------------------------------------------ remaining runtime checks
@@ -562,23 +507,17 @@ def test_r_empty_template_expression_is_an_empty_string_and_source_url_is_bound(
 
 
 @needs_quickjs
-def test_g_java_get_element_returns_a_list_only_on_1_1_2() -> None:
+def test_g_java_get_element_returns_a_list() -> None:
     runtime = _runtime()
     html = '<div class="a"><p>1</p></div><div class="a"><p>2</p></div>'
     script = 'String(Array.isArray(java.getElement(".a")))'
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js(script, html, runtime) == "false"
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js(script, html, runtime) == "true"
+    assert vsp.evaluate_js(script, html, runtime) == "true"
 
 
 @needs_quickjs
-def test_zero_width_space_in_code_fails_on_1_1_1_and_runs_on_1_1_2() -> None:
+def test_zero_width_space_in_code_runs() -> None:
     runtime = _runtime()
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp.evaluate_js("1​+2", "", runtime) == ""
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp.evaluate_js("1​+2", "", runtime) == "3"
+    assert vsp.evaluate_js("1​+2", "", runtime) == "3"
 
 
 @needs_quickjs
@@ -589,20 +528,19 @@ def test_j_a_jsonp_wrapper_is_not_auto_objectified_but_whole_json_is() -> None:
 
 
 def test_a_txt_book_url_shortcut_is_skipped_when_a_chapter_list_rule_exists(monkeypatch) -> None:
-    """App profile 1.1.2: the `.txt` single-chapter shortcut applies only without a chapterList rule (Legado has none)."""
+    """The `.txt` single-chapter shortcut applies only without a chapterList rule (Legado has none)."""
     src = _toc_src()
     pages = {"/book.txt": _toc_page(3)}
     site = Site(pages)
     monkeypatch.setattr(vsp, "fetch_text", site)
-    with app_profiles.app_profile_scope("1.1.2"):
-        result = vsp.resolve_toc_source(requests.Session(), src, vsp.make_runtime(src), f"{BASE}/book.txt", f"{BASE}/book.txt")
+    result = vsp.resolve_toc_source(requests.Session(), src, vsp.make_runtime(src), f"{BASE}/book.txt", f"{BASE}/book.txt")
     assert result[0] is True
     assert site.requested("/book.txt") >= 1
     assert result[2] == f"{BASE}/c/1"  # the rule ran on the page instead of collapsing to one synthetic chapter
 
 
 def test_explicit_css_rule_accepts_the_camel_case_last_rule_keywords() -> None:
-    """sudugu: `@css:div.con@textNodes` returned nothing because the keyword was compared lower-cased only."""
+    """sample-i: `@css:div.con@textNodes` returned nothing because the keyword was compared lower-cased only."""
     runtime = _runtime()
     html = '<div class="con" data-k="v">\n&emsp;&emsp;民国<br />\n<br />\n&emsp;&emsp;木森<br />\n</div>'
     assert vsp.evaluate_rule("@css:div.con@textNodes", html, runtime) == ["民国\n木森"]
@@ -630,13 +568,10 @@ def test_pure_javascript_search_rules_read_the_init_key_and_the_old_alias() -> N
     assert vsp.pure_javascript_rules_for_operation(pure, "search") is True
 
 
-def test_js_lib_loses_format_characters_only_on_1_1_2() -> None:
+def test_js_lib_loses_format_characters() -> None:
     src = {"bookSourceName": "lib", "bookSourceUrl": BASE, "jsLib": "function f()​{ return 1; }"}
     runtime = vsp.make_runtime(src)
-    with app_profiles.app_profile_scope("1.1.1"):
-        assert vsp._js_lib_for_engine(runtime) == src["jsLib"]
-    with app_profiles.app_profile_scope("1.1.2"):
-        assert vsp._js_lib_for_engine(runtime) == "function f(){ return 1; }"
+    assert vsp._js_lib_for_engine(runtime) == "function f(){ return 1; }"
 
 
 def test_toc_window_stops_after_the_first_page_with_any_chapter_and_drops_synthetic_volumes(monkeypatch) -> None:
@@ -648,10 +583,8 @@ def test_toc_window_stops_after_the_first_page_with_any_chapter_and_drops_synthe
         "/toc": '<ul class="toc"><li><a>卷一</a></li></ul><a class="n" href="/toc2">下一页</a>',
         "/toc2": _toc_page(3),
     }
-    with app_profiles.app_profile_scope("1.1.1"):
-        site, windowed = _walk(monkeypatch, pages, src, first_page_only=True)
-        assert windowed[0] is False
-        assert site.requested("/toc2") == 0
+    site, windowed = _walk(monkeypatch, pages, src, first_page_only=True)
+    assert (windowed[0], site.requested("/toc2")) == (False, 0)
 
 
 def test_all_chapters_guess_waits_for_pagination_candidates(monkeypatch) -> None:
